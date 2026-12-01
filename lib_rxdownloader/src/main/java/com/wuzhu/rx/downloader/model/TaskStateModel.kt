@@ -8,9 +8,9 @@ import com.wuzhu.rx.downloader.DownloadTask
  */
 @Keep
 data class TaskStateModel @JvmOverloads constructor(
-    var task: DownloadTask,
-    @Volatile @State var state: Int = 0,
-    var exception: Throwable? = null,
+    val task: DownloadTask,
+    @State val state: Int = State.PREPARE,
+    val exception: Throwable? = null,
 ) {
     override fun toString(): String {
         return "TaskStateModel::${this.hashCode()}(state=${State.toString(state)})"

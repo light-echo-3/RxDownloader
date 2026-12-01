@@ -1,7 +1,5 @@
 package com.wuzhu.rx.downloader
 
-import android.os.SystemClock
-import android.util.Log
 import androidx.annotation.Keep
 import com.wuzhu.rx.downloader.exceptions.DownloadException
 import com.wuzhu.rx.downloader.model.State
@@ -9,428 +7,270 @@ import com.wuzhu.rx.downloader.model.TaskProgressModel
 import com.wuzhu.rx.downloader.model.TaskStateModel
 import com.wuzhu.rx.downloader.utils.FilePathUtils
 import com.wuzhu.rx.downloader.utils.MD5Utils
-import io.reactivex.Observable
-import io.reactivex.disposables.CompositeDisposable
-import io.reactivex.schedulers.Schedulers
-import io.reactivex.subjects.BehaviorSubject
-import okhttp3.Call
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.job
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.sync.withPermit
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.Response
+import okhttp3.ResponseBody
 import java.io.File
-import java.io.FileNotFoundException
-import java.io.InputStream
 import java.io.RandomAccessFile
 import java.util.concurrent.TimeUnit
-import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.coroutines.resume
+import kotlin.coroutines.resumeWithException
 
-/**
- * @author Hdq on 2021/3/9.
- */
 @Keep
-class DownloadTask {
+class DownloadTask internal constructor(
+    private val lock: Any,
+    private val permits: Semaphore,
+    private val owner: CoroutineScope,
+    private val onChange: () -> Unit,
+) {
+    constructor() : this(Any(), Semaphore(1), CoroutineScope(SupervisorJob() + Dispatchers.IO), {})
 
     companion object {
-        private const val TAG = "---DownloadTask"
+        private val pendingStates = setOf(State.PREPARE, State.START, State.DOWNLOADING)
+        private val defaultClient by lazy {
+            OkHttpClient.Builder().connectTimeout(15, TimeUnit.SECONDS).build()
+        }
+        private val contentRange = Regex("""bytes (\d+)-(\d+)/(\d+|\*)""", RegexOption.IGNORE_CASE)
     }
 
-    private val subscriptions = CompositeDisposable()
-    private val progressSubject = BehaviorSubject.create<TaskProgressModel>()
+    private val progress = MutableStateFlow(TaskProgressModel(this))
+    private val state = MutableStateFlow(TaskStateModel(this))
+    val progressFlow = progress.asStateFlow()
+    val stateFlow = state.asStateFlow()
 
-    /**
-     * 这里提前new出来，避免使用时候频繁创建对象
-     * 范围 0 - 100
-     */
-    private val taskProgressModel = TaskProgressModel(this)
-    private val stateSubject = BehaviorSubject.create<TaskStateModel>()
-
-    /**
-     * 这里提前new出来，避免使用时候频繁创建对象
-     */
-    private val taskStateModel = TaskStateModel(this)
-    private var downloadCall: Call? = null
-    private val isStop = AtomicBoolean(false)
+    private val fileLock = Mutex()
+    private var active: Job? = null
+    internal var isDestroyed = false
+        private set
+    private val headers = mutableMapOf<String, String>()
+    private val business = DownloadTaskBusiness()
     lateinit var downloadUrl: String
     lateinit var localFileName: String
-    var weight: Float = 1f//记录该任务的权重值.用于多个任务在一起时候计算总进度
-
-    /**
-     * md5检测：
-     * 下载前 & 下载后 检测md5
-     */
+    var weight: Float = 1f
     var md5: String? = null
-
-    private val business = DownloadTaskBusiness()
-
-    private var sendProcessTime:Long = 0
-
     var client: OkHttpClient? = null
-        get() {
-            field ?: run {
-                field = OkHttpClient.Builder().connectTimeout(15 * 1000, TimeUnit.MILLISECONDS).build()
-            }
-            return field
-        }
-
-    private val mHeaders = mutableMapOf<String, String>()
+        get() = field ?: defaultClient
 
     fun create(downloadUrl: String, localFileName: String, weight: Float = 1f) {
-        if (downloadUrl.isBlank()) {
-            throwException("DownloadTask: 传入的url为空，localFileName = $localFileName")
-        }
-        if (localFileName.isBlank()) {
-            throwException("DownloadTask: 传入的本地文件路径为空，downloadUrl = $downloadUrl")
-        }
-        if (weight <= 0) {
-            throwException("DownloadTask: fileLength不能<=0")
-        }
-        this.downloadUrl = downloadUrl
-        this.localFileName = localFileName
-        this.weight = weight
-        reset(true)
-    }
-
-
-    /**
-     * 整段代码是同步执行的
-     * 不能直接在主线程执行，如果主线程执行，请调用[DownloadTask.start]
-     */
-    fun startSync() {
-        Log.w(TAG, "task--start: $this")
-        try {
-            isStop.getAndSet(false)
-            notifyStart()
-            checkDownload(downloadUrl, localFileName)
-            Log.w(TAG, "task--任务执行结束: $this")
-        } catch (e: Exception) {
-            notifyError(e)
-            Log.e(TAG, "task--任务执行错误: $this", e)
+        if (downloadUrl.isBlank()) throw DownloadException("下载 URL 为空")
+        if (localFileName.isBlank()) throw DownloadException("本地文件路径为空")
+        if (!weight.isFinite() || weight <= 0) throw DownloadException("任务权重必须是正数")
+        synchronized(lock) {
+            check(active?.isCompleted != false && !isDestroyed)
+            this.downloadUrl = downloadUrl
+            this.localFileName = localFileName
+            this.weight = weight
+            reset(true)
         }
     }
 
-    /**
-     * 可在主线程直接调用
-     */
-    fun start() {
-        Schedulers.io().scheduleDirect { startSync() }
+    fun getProgress() = progress.value.progress
+    fun getState(): @State Int = state.value.state
+
+    fun addHeader(key: String, value: String) = synchronized(lock) { headers[key] = value }
+    fun addHeaders(headers: Map<String, String>) = synchronized(lock) { this.headers.putAll(headers) }
+
+    fun isTempFileExists() = File(FilePathUtils.getTempFileName(localFileName, md5)).exists()
+
+    fun reset(isResetProgress: Boolean) = synchronized(lock) {
+        if (isResetProgress) progress.value = TaskProgressModel(this)
+        setState(State.PREPARE)
     }
 
-    /***
-     * 要支持异步调用，不能加锁，否则call?.cancel()不能立即生效
-     */
-    fun stop() {
-        Log.e(TAG, "task--stop: $this")
-        downloadCall?.let {
-            if (!it.isCanceled) {
-                it.cancel()
-                Log.e(TAG, "task--stop--cancel--downloadCall: $this")
-            }
+    /** 同一任务运行期间重复调用会返回同一个 Job。下载错误通过 stateFlow 报告。 */
+    @JvmOverloads
+    fun start(scope: CoroutineScope = owner): Job = synchronized(lock) {
+        check(!isDestroyed) { "任务已销毁" }
+        val previous = active
+        if (previous != null && previous.isActive && getState() in pendingStates) {
+            return previous
         }
-        isStop.getAndSet(true)
-    }
-
-
-    fun destroy() {
-        stop()
-        subscriptions.dispose()
-    }
-
-
-    private fun checkDownload(downloadUrl: String, localFileName: String) {
-        if (business.checkFileNameTooLong(localFileName)) {
-            throwException("文件名称过长，不能超过200个字符：localFileName=$localFileName")
-        }
-        md5?.let { _md5 ->
-            //检测本地文件
-            if (business.checkExistedLocalFile(localFileName, _md5)) {
-                notifySuccess()
-                return
-            }
-            //检测本地临时文件 - 文件已经下载完成，就差改个名字了
-            val tempFileName = FilePathUtils.getTempFileName(localFileName, _md5)
-            val tempFile = File(tempFileName)
-            if (business.checkTempFileIsDownloadComplete(tempFile, _md5)) {
-                val success = tempFile.renameTo(File(localFileName)) //重命名
-                if (success) {
-                    notifySuccess()
-                } else {
-                    throwException("temp file md5检测成功，重命名失败")
-                }
-                return
-            }
-            //检测本地临时文件 md5
-            business.checkMd5BeforeDownload(tempFile, _md5)
-        }
-        download(downloadUrl, localFileName)
-    }
-
-
-    fun reset(isResetProgress: Boolean) {
-        if (isResetProgress) {
-            taskProgressModel.progress = 0f
-        }
-        progressSubject.onNext(taskProgressModel)
-        notifyPrepare()
-    }
-
-    private fun download(downloadUrl: String, localFileName: String) {
-        var inputStream: InputStream? = null
-        var savedFile: RandomAccessFile? = null
-        var downloadedLength: Long = 0 //记录已经下载的文件长度
-        val tempFile = File(FilePathUtils.getTempFileName(localFileName, md5)) //临时文件
-        if (tempFile.exists()) {
-            //如果文件存在的话，得到文件的大小
-            downloadedLength = tempFile.length()
-        }
-        /**
-         * HTTP请求是有一个Header的，里面有个Range属性是定义下载区域的，它接收的值是一个区间范围，
-         * 比如：Range:bytes=0-10000。这样我们就可以按照一定的规则，将一个大文件拆分为若干很小的部分，
-         * 然后分批次的下载，每个小块下载完成之后，再合并到文件中；这样即使下载中断了，重新下载时，
-         * 也可以通过文件的字节长度来判断下载的起始点，然后重启断点续传的过程，直到最后完成下载过程。
-         */
-        val requestBuilder = Request.Builder()
-        addCustomHeaders(requestBuilder)
-        val request = requestBuilder.addHeader("RANGE", "bytes=$downloadedLength-") //断点续传要用到的，指示下载的区间
-            .url(downloadUrl).build()
-        try {
-            downloadCall = client!!.newCall(request)
-            val response = downloadCall!!.execute()
-            if (response.code() !in 200 until 300) {//处理错误码
-                handleErrorCode(response, localFileName)
-                return
-            }
-            response.body() ?: throwException("server返回的数据是空的")
-            if (!isSupportBreakpointResume(response)) {
-                Log.e(TAG, "download--: server 不支持断点;;$this")
-                tempFile.deleteOnExit()
-                downloadedLength = 0
-            }
-            response.body()?.let { responseBody ->
-                val breakpointContentLength = responseBody.contentLength()
-                val isFileLengthUnKnow = isFileLengthUnKnow(breakpointContentLength)
-                if (isFileLengthUnKnow) {//文件长度未知，不支持断点
-                    Log.e(TAG, "download--length: 文件长度未知，不支持断点")
-                    tempFile.deleteOnExit()
-                    downloadedLength = 0
-                }
-                val totalFileLength = downloadedLength + breakpointContentLength
-                Log.e(TAG, "download--length: 已经下载的length：$downloadedLength")
-                Log.e(TAG, "download--length: server返回的content-length=$breakpointContentLength")
-                Log.e(TAG, "download--length: 计算的文件总大小：$totalFileLength")
-                val localFile = File(localFileName)
-                if (localFile.exists() && !isFileLengthUnKnow && localFile.length() != totalFileLength) {
-                    Log.e(TAG, "download: 文件有错误,删除本地文件（一次错误检测）localFile=$localFile")
-                    localFile.delete()
-                }
-                inputStream = responseBody.byteStream()
-                //判断文件夹是否存在，不存在创建文件夹
-                createTempFileDir(tempFile)
-                savedFile = RandomAccessFile(tempFile, "rw")
-                savedFile?.seek(downloadedLength) //跳过已经下载的字节
-                val buffer = ByteArray(1024)//小buffer反而下载更快
-                var total = 0
-                var len = 0
-                notifyDownloading()
-                while (!isStop.get() && inputStream?.read(buffer).also { len = it ?: -1 } != -1) {
-                    total += len
-                    savedFile?.write(buffer, 0, len)
-                    //计算已经下载的百分比
-                    if (isFileLengthUnKnow) {
-                        taskProgressModel.progress = 100f
-                    } else {
-                        taskProgressModel.progress = (total + downloadedLength) / totalFileLength.toFloat() * 100f
-                    }
-                    if (taskProgressModel.progress == 100f || checkCanSendProcess()) {
-                        progressSubject.onNext(taskProgressModel)
-                    }
-                }
-                response.body()?.close()
-                val progress = taskProgressModel.progress
-                if (progress > 100) {
-                    throwException(
-                        "progress =$progress,下载的文件大小 > server给的大小,localFileLength=${tempFile.length()},serverFileLength=$totalFileLength",
-                        localFile,
-                        tempFile,
-                    )
-                }
-                if (progress == 100f) {
-                    if (tempFile.renameTo(localFile)) {//重命名
-                        if (business.checkMd5AfterDownloadComplete(localFile, md5, MD5Utils.getContentMD5Header(response.headers()))) {
-                            notifySuccess()
-                        } else {
-                            throwException("下载完成，check md5 失败")
+        val url = downloadUrl
+        val target = File(localFileName)
+        val checksum = md5
+        val requestHeaders = headers.toMap()
+        val httpClient = client!!
+        reset(!isTempFileExists())
+        // 在调用线程按入队顺序申请许可，再把网络和文件操作派发到 IO。
+        val job = scope.launch(Dispatchers.Unconfined, start = CoroutineStart.LAZY) {
+            // 暂停后立即重启时，等上一次关闭文件再打开同一临时文件。
+            fileLock.withLock {
+                permits.withPermit {
+                    withContext(Dispatchers.IO) {
+                        val current = coroutineContext.job
+                        try {
+                            synchronized(lock) {
+                                current.ensureActive()
+                                setState(State.START)
+                            }
+                            transfer(current, url, target, checksum, requestHeaders, httpClient)
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (e: Exception) {
+                            synchronized(lock) {
+                                current.ensureActive()
+                                setState(State.ERROR, e)
+                            }
                         }
-                    } else {
-                        throwException("重命名失败")
                     }
-                } else if (isStop.get()) {
-                    Log.e(TAG, "task--stopped(没有异常): $this")
-                    notifyStop(null)
-                } else {
-                    throwException(
-                        "不是stop，且progress!=100 (说明本地文件的长度!=server文件的长度),localFileLength=${tempFile.length()},serverFileLength=$totalFileLength",
-                        localFile,
-                        tempFile,
-                    )
                 }
             }
-        } catch (e: Exception) {
-            if (e is FileNotFoundException) {
-                Log.e(TAG, "发生严重错误！！！写本地文件失败")
+        }
+        active = job
+        job.invokeOnCompletion { cause ->
+            synchronized(lock) {
+                if (active === job) {
+                    active = null
+                    if (cause is CancellationException && getState() in pendingStates) setState(State.STOPPED)
+                }
             }
-            handleCancelException(e)
-        } finally {
+        }
+        job.start()
+        job
+    }
+
+    /** 在调用方的作用域中等待下载，结束状态可从 stateFlow.value 读取。 */
+    suspend fun download() = coroutineScope { start(this).join() }
+
+    @Deprecated("在协程中使用 download()", ReplaceWith("download()"))
+    fun startSync() = runBlocking { download() }
+
+    fun stop() = synchronized(lock) {
+        active?.cancel()
+        if (getState() in pendingStates) setState(State.STOPPED)
+    }
+
+    fun destroy() = synchronized(lock) {
+        isDestroyed = true
+        stop()
+    }
+
+    private fun setState(value: Int, error: Throwable? = null) {
+        state.value = TaskStateModel(this, value, error)
+        onChange()
+    }
+
+    private fun finish(job: Job, target: File, temp: File? = null) = synchronized(lock) {
+        job.ensureActive()
+        if (temp != null && !temp.renameTo(target)) throw DownloadException("临时文件重命名失败")
+        progress.value = TaskProgressModel(this, 100f)
+        setState(State.SUCCESS)
+    }
+
+    private suspend fun transfer(
+        job: Job, url: String, target: File, checksum: String?,
+        requestHeaders: Map<String, String>, httpClient: OkHttpClient,
+    ) {
+        if (business.checkFileNameTooLong(target.path)) throw DownloadException("本地路径超过 200 个字符")
+        val temp = File(FilePathUtils.getTempFileName(target.path, checksum))
+        if (checksum != null) {
+            if (business.checkExistedLocalFile(target.path, checksum)) return finish(job, target)
+            if (business.checkTempFileIsDownloadComplete(temp, checksum)) return finish(job, target, temp)
+        }
+
+        val offset = temp.length()
+        val request = Request.Builder().url(url).apply {
+            requestHeaders.forEach { (name, value) -> addHeader(name, value) }
+            header("Range", "bytes=$offset-")
+        }.build()
+        val call = httpClient.newCall(request)
+        // 在 IO 协程中读写。取消钩子在阻塞的 execute/read 返回之前就能关闭 socket。
+        val contentMd5 = suspendCancellableCoroutine<String?> { continuation ->
+            continuation.invokeOnCancellation { call.cancel() }
             try {
-                savedFile?.close()
-                inputStream?.close()
+                val header = call.execute().use { response ->
+                    job.ensureActive()
+                    if (!response.isSuccessful) {
+                        if (response.code() == 416) temp.delete()
+                        throw DownloadException("HTTP ${response.code()}")
+                    }
+                    val body = response.body() ?: throw DownloadException("响应体为空")
+                    val start = if (response.code() == 206) offset else 0L
+                    val length = expectedLength(response, offset, body.contentLength())
+                    writeBody(job, body, temp, start, length)
+                    MD5Utils.getContentMD5Header(response.headers())
+                }
+                continuation.resume(header)
             } catch (e: Exception) {
-                e.printStackTrace()
+                continuation.resumeWithException(e)
             }
         }
-    }
-
-    private fun checkCanSendProcess(): Boolean {
-        if (SystemClock.uptimeMillis() - sendProcessTime > 16) {
-            sendProcessTime = SystemClock.uptimeMillis()
-            return true
+        job.ensureActive()
+        if (!business.checkMd5AfterDownloadComplete(temp, checksum, contentMd5)) {
+            temp.delete()
+            throw DownloadException("下载文件 MD5 校验失败")
         }
-        return false
+        finish(job, target, temp)
     }
 
-    private fun isSupportBreakpointResume(response: Response): Boolean {
-        val result = response.code() == 206 && !response.header("Content-Range").isNullOrBlank()
-        Log.d(TAG, "isSupportBreakpointResume: $result;;$this")
-        return result
-    }
-
-    private fun handleErrorCode(response: Response, localFileName: String) {
-        when (response.code()) {
-            416 -> {//Requested Range Not Satisfiable
-                val tempFile = File(FilePathUtils.getTempFileName(localFileName, md5))
-                tempFile.deleteOnExit()
-            }
-
-            else -> {
-            }
+    private fun expectedLength(response: Response, offset: Long, bodyLength: Long): Long {
+        if (response.code() != 206) return bodyLength
+        val range = contentRange.matchEntire(response.header("Content-Range").orEmpty())
+            ?: throw DownloadException("无效的 Content-Range")
+        val (first, last, size) = range.destructured
+        val end = last.toLong()
+        if (first.toLong() != offset || end < offset ||
+            (size != "*" && size.toLong() - 1 != end) ||
+            (bodyLength >= 0 && bodyLength != end - offset + 1)) {
+            throw DownloadException("续传范围与请求不匹配")
         }
-        throwException("errorCode=${response.code()},errorBody=${response.body()?.string()}")
+        return end + 1
     }
 
-    private fun throwException(errorMessage: String, localFile: File? = null, tempFile: File? = null) {
-        localFile?.deleteOnExit()
-        tempFile?.deleteOnExit()
-        throw DownloadException(errorMessage)
-    }
-
-    private fun addCustomHeaders(requestBuilder: Request.Builder) {
-        mHeaders.forEach {
-            requestBuilder.addHeader(it.key, it.value)
+    private fun writeBody(job: Job, body: ResponseBody, temp: File, start: Long, length: Long) {
+        temp.parentFile?.let {
+            if (!it.isDirectory && !it.mkdirs() && !it.isDirectory) throw DownloadException("无法创建目录 $it")
         }
-    }
-
-    @Suppress("unused")
-    fun addHeader(key: String, value: String) {
-        mHeaders[key] = value
-    }
-
-    fun addHeaders(headers: Map<String, String>) {
-        mHeaders.putAll(headers)
-    }
-
-    private fun handleCancelException(e: Exception) {
-        //调用call.cancel会抛出异常
-        if (isStop.get()) {
-            Log.e(TAG, "task--stopped(有异常)--调用call.cancel，进入异常处理逻辑: $this", e)
-            notifyStop(e)
-        } else {
-            notifyError(e)
+        synchronized(lock) {
+            job.ensureActive()
+            if (start == 0L) progress.value = TaskProgressModel(this)
+            setState(State.DOWNLOADING)
         }
-    }
-
-    private fun createTempFileDir(tempFile: File) {
-        tempFile.parentFile?.let {
-            if (it.isFile) {
-                Log.e(TAG, "发生严重错误！！！删除本地文件！！！期望是个文件夹，实际是个文件：dir=$it")
-                it.deleteOnExit()
-            }
-            if (!it.exists()) {
-                if (it.mkdirs()) {
-                    Log.e(TAG, "发生严重错误！！！创建要下载的文件夹失败：dir=$it")
+        RandomAccessFile(temp, "rw").use { file ->
+            file.setLength(start)
+            file.seek(start)
+            val input = body.byteStream()
+            val buffer = ByteArray(DEFAULT_BUFFER_SIZE)
+            var written = start
+            var lastUpdate = 0L
+            while (true) {
+                job.ensureActive()
+                val count = input.read(buffer)
+                if (count < 0) break
+                file.write(buffer, 0, count)
+                written += count
+                val now = System.nanoTime()
+                if (length > 0 && (lastUpdate == 0L || now - lastUpdate >= 16_000_000L)) {
+                    synchronized(lock) {
+                        job.ensureActive()
+                        val percent = (100.0 * written / length).toFloat().coerceAtMost(100f)
+                        progress.value = TaskProgressModel(this, percent)
+                        onChange()
+                    }
+                    lastUpdate = now
                 }
             }
+            if (length >= 0 && written != length) throw DownloadException("下载长度与响应不匹配")
         }
     }
-
-    private fun isFileLengthUnKnow(contentLength: Long): Boolean {
-        return contentLength < 0
-    }
-
-    fun getProgressObservable(): Observable<TaskProgressModel> = progressSubject.doOnSubscribe {
-        subscriptions.add(it)
-    }.onErrorReturn {
-        it.printStackTrace()
-        taskProgressModel
-    }.observeOn(Schedulers.io())
-
-    fun getProgress(): Float = taskProgressModel.progress
-    fun getStateObservable(): Observable<TaskStateModel> = stateSubject.doOnSubscribe {
-        subscriptions.add(it)
-    }.onErrorReturn {
-        it.printStackTrace()
-        taskStateModel.state = State.ERROR
-        taskStateModel.exception = it
-        taskStateModel
-    }
-
-    fun getState(): @State Int = taskStateModel.state
-
-    override fun toString(): String {
-        return "DownloadTask::${this.hashCode()}(isStop='$isStop',state='$taskStateModel',downloadUrl='$downloadUrl', localFileName='$localFileName')"
-    }
-
-    fun isTempFileExists(): Boolean {
-        return File(FilePathUtils.getTempFileName(localFileName, md5)).exists()
-    }
-
-    private fun notifyPrepare() {
-        taskStateModel.state = State.PREPARE
-        stateSubject.onNext(taskStateModel)
-        Log.w(TAG, "notifyPrepare: $this")
-    }
-
-    private fun notifyStart() {
-        taskStateModel.state = State.START
-        stateSubject.onNext(taskStateModel)
-        Log.w(TAG, "notifyDownloading: $this")
-    }
-
-    private fun notifyDownloading() {
-        taskStateModel.state = State.DOWNLOADING
-        stateSubject.onNext(taskStateModel)
-        Log.w(TAG, "notifyDownloading: $this")
-    }
-
-    private fun notifySuccess() {
-        taskProgressModel.progress = 100f
-        progressSubject.onNext(taskProgressModel)
-        taskStateModel.state = State.SUCCESS
-        stateSubject.onNext(taskStateModel)
-        Log.w(TAG, "notifySuccess: $this")
-    }
-
-    private fun notifyStop(e: Exception?) {
-        taskStateModel.state = State.STOPPED
-        stateSubject.onNext(taskStateModel)
-        Log.w(TAG, "notifyStop: $this", e)
-    }
-
-    fun notifyError(e: Exception?) {
-        Log.w(TAG, "notifyError: $this", e)
-        taskStateModel.exception = e
-        taskStateModel.state = State.ERROR
-        stateSubject.onNext(taskStateModel)
-        isStop.getAndSet(true)
-    }
-
-
 }

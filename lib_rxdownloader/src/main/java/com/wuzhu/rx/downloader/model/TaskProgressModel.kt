@@ -8,7 +8,6 @@ import com.wuzhu.rx.downloader.DownloadTask
  */
 @Keep
 data class TaskProgressModel @JvmOverloads constructor(
-    var task: DownloadTask,
-    @Volatile var progress: Float = 0f, //范围 0 - 100
-) {
-}
+    val task: DownloadTask,
+    val progress: Float = 0f, //范围 0 - 100
+)
