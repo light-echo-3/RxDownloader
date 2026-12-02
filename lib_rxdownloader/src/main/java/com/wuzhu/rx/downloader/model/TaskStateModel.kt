@@ -9,7 +9,7 @@ import com.wuzhu.rx.downloader.DownloadTask
 @Keep
 data class TaskStateModel @JvmOverloads constructor(
     val task: DownloadTask,
-    @State val state: Int = State.PREPARE,
+    @param:State val state: Int = State.PREPARE,
     val exception: Throwable? = null,
 ) {
     override fun toString(): String {

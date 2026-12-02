@@ -9,7 +9,7 @@ import com.wuzhu.rx.downloader.DownloadGroup
 @Keep
 data class GroupStateModel @JvmOverloads constructor(
     val group: DownloadGroup,
-    @State val state: Int = State.PREPARE,
+    @param:State val state: Int = State.PREPARE,
     val exception: Throwable? = null,
 ) {
     override fun toString(): String {

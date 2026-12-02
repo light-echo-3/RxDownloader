@@ -19,6 +19,6 @@ class ExampleInstrumentedTest {
     fun useAppContext() {
         // Context of the app under test.
         val appContext = InstrumentationRegistry.getInstrumentation().targetContext
-        assertEquals("com.hardy.rx.downloader", appContext.packageName)
+        assertEquals("com.wuzhu.rx.downloader.test", appContext.packageName)
     }
 }
