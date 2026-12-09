@@ -28,7 +28,7 @@ internal class RangeTransfer(
     private val permits: Semaphore,
     private val temp: File,
     private val onRunning: () -> Unit,
-    private val progress: (Long, Long?) -> Unit,
+    private val progress: (Long, Long?, SegmentProgress) -> Unit,
 ) {
     private val base = Request.Builder().url(url).apply {
         headers.forEach { (name, value) -> header(name, value) }
@@ -72,7 +72,7 @@ internal class RangeTransfer(
             Probe.Fallback -> Unit
         }
         withContext(Dispatchers.IO) { DownloadSegments.discard(temp) }
-        progress(0, null)
+        progress(0, null, SegmentProgress.Sequential)
         return request(base) { job, response ->
             if (response.code() != 200) throw IOException("完整下载返回 HTTP ${response.code()}")
             writeFull(job, response)
@@ -94,7 +94,7 @@ internal class RangeTransfer(
 
     private suspend fun downloadRanges(version: Representation) {
         val plan = withContext(Dispatchers.IO) { DownloadSegments.open(temp, version) }
-        progress(plan.downloaded, version.size)
+        progress(plan.downloaded, version.size, plan.snapshot())
         coroutineScope {
             for (segment in plan.segments) {
                 if (segment.nextOffset < segment.endExclusive) launch { downloadSegment(plan, segment) }
@@ -161,7 +161,7 @@ internal class RangeTransfer(
         DownloadSegments.discard(temp)
         RandomAccessFile(temp, "rw").use { file ->
             file.setLength(0)
-            progress(0, total)
+            progress(0, total, SegmentProgress.Sequential)
             val buffer = ByteArray(DEFAULT_BUFFER_SIZE)
             val input = body.byteStream()
             var written = 0L
@@ -172,7 +172,7 @@ internal class RangeTransfer(
                 if (total != null && count > total - written) throw IOException("完整响应超过声明长度")
                 file.write(buffer, 0, count)
                 written += count
-                progress(written, total)
+                progress(written, total, SegmentProgress.Sequential)
             }
             if (total != null && written != total) throw IOException("完整响应长度不匹配")
             file.fd.sync()

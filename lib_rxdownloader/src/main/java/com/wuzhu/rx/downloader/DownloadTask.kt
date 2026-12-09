@@ -51,6 +51,8 @@ class DownloadTask internal constructor(
     private val temp = File(FilePathUtils.getTempFileName(localFileName, md5))
     private val current = MutableStateFlow(NodeSnapshot(NodeState.Idle, 0, null))
     override val snapshot = current.asStateFlow()
+    private val currentSegments = MutableStateFlow<SegmentProgress>(SegmentProgress.Pending)
+    val segmentProgress = currentSegments.asStateFlow()
 
     private val fileLock = Mutex()
     private var active: Job? = null
@@ -114,7 +116,10 @@ class DownloadTask internal constructor(
                 }
             }
         }
-        if (!job.isCancelled) setState(NodeState.Queued)
+        if (!job.isCancelled) {
+            currentSegments.value = SegmentProgress.Pending
+            setState(NodeState.Queued)
+        }
         job.start()
         job
     }
@@ -147,12 +152,16 @@ class DownloadTask internal constructor(
                 onRunning = {
                     synchronized(tree) {
                         run.ensureActive()
-                        if (getState() == NodeState.Queued) setState(NodeState.Running)
+                        if (getState() == NodeState.Queued) {
+                            currentSegments.value = SegmentProgress.Probing
+                            setState(NodeState.Running)
+                        }
                     }
                 },
-                progress = { bytes, total ->
+                progress = { bytes, total, segments ->
                     synchronized(tree) {
                         run.ensureActive()
+                        currentSegments.value = segments
                         publish(NodeSnapshot(NodeState.Running, bytes, total))
                     }
                 },
@@ -164,6 +173,7 @@ class DownloadTask internal constructor(
                     temp.delete()
                     synchronized(tree) {
                         run.ensureActive()
+                        currentSegments.value = SegmentProgress.Pending
                         publish(NodeSnapshot(NodeState.Running, 0, null))
                     }
                     throw DownloadException("下载文件 MD5 校验失败")
@@ -174,6 +184,7 @@ class DownloadTask internal constructor(
             run.ensureActive()
             if (!cached && !temp.renameTo(target)) throw DownloadException("临时文件重命名失败")
             DownloadSegments.checkpoint(temp).delete()
+            if (cached) currentSegments.value = SegmentProgress.Cached
             val size = target.length()
             publish(NodeSnapshot(NodeState.Completed, size, size))
         }

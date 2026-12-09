@@ -2,6 +2,12 @@
 
 基于 Kotlin 协程和 OkHttp 的 Android 下载库，支持 HTTP 断点续传、MD5 校验、自定义请求头和嵌套下载组。
 
+## Android Demo
+
+打开示例应用，点击 **下载文件夹**，即可下载 `oss://tietie-static-res/games/game/test/` 的示例清单。每个子目录对应一个下载组，每个文件对应一个任务。页面显示总进度和实际保存路径，支持暂停、继续和重试。默认保存到应用专属的 `Download/games/game/test/` 目录。
+
+该前缀的对象支持公开读取，列目录需要授权。APK 内置 `app/src/main/assets/game-test.json`，可直接运行。OSS 内容变更后，在本机配置具备列目录权限的 `OSS_ACCESS_KEY_ID`、`OSS_ACCESS_KEY_SECRET`（临时凭据另设 `OSS_SESSION_TOKEN`），用安装了 `oss2` 的 Python 运行 `python3 app/scripts/refresh_game_test.py`，再构建 Demo。
+
 ## 下载树
 
 ```kotlin

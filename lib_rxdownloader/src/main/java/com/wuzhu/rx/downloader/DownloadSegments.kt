@@ -5,6 +5,7 @@ import java.io.DataOutputStream
 import java.io.File
 import java.io.IOException
 import java.io.RandomAccessFile
+import java.util.Collections
 
 internal data class DownloadSegment(val start: Long, val endExclusive: Long, var nextOffset: Long)
 
@@ -18,9 +19,13 @@ internal class DownloadSegments private constructor(
 ) {
     val downloaded: Long get() = segments.sumOf { it.nextOffset - it.start }
 
+    fun snapshot() = SegmentProgress.Ranges(Collections.unmodifiableList(segments.map {
+        SegmentSnapshot(it.start, it.endExclusive, it.nextOffset)
+    }))
+
     /** Each writer syncs its own descriptor before entering this serialized checkpoint update. */
     @Synchronized
-    fun commit(segment: DownloadSegment, offset: Long, progress: (Long, Long) -> Unit) {
+    fun commit(segment: DownloadSegment, offset: Long, progress: (Long, Long, SegmentProgress) -> Unit) {
         val previous = segment.nextOffset
         segment.nextOffset = offset
         try {
@@ -29,7 +34,7 @@ internal class DownloadSegments private constructor(
             segment.nextOffset = previous
             throw e
         }
-        progress(downloaded, version.size)
+        progress(downloaded, version.size, snapshot())
     }
 
     private fun save() {

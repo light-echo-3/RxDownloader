@@ -1,5 +1,23 @@
 <resources>
     <string name="app_name">RxDownloader</string>
-    <string name="download_progress">%1$d%%</string>
-    <string name="download_bytes">%1$d B</string>
+    <string name="source_folder">oss://tietie-static-res/games/game/test/</string>
+    <string name="transfer">%1$d 个文件 · %2$s / %3$s</string>
+    <string name="complete">已完成 %1$d 个文件 · %2$s</string>
+    <string name="failed">下载失败：%1$s</string>
+    <string name="save_location">保存目录</string>
+    <string name="start_download">下载文件夹</string>
+    <string name="pause_download">暂停</string>
+    <string name="resume_download">继续下载</string>
+    <string name="retry_download">重试</string>
+    <string name="finished_download">已完成</string>
+    <string name="node_collapsed">▸ %1$s</string>
+    <string name="node_expanded">▾ %1$s</string>
+    <string name="range_count">%1$d 块</string>
+    <string name="segment_line">第 %1$d 块　%2$s / %3$s　%4$d%%</string>
+    <string name="pending">等待下载</string>
+    <string name="queued">排队中</string>
+    <string name="probing">正在探测分块支持</string>
+    <string name="paused">已暂停</string>
+    <string name="sequential">顺序下载</string>
+    <string name="cached">已使用校验通过的本地文件</string>
 </resources>

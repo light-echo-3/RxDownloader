@@ -88,12 +88,17 @@ class SegmentDownloadTest {
             val nested = group.addGroup("assets").addGroup("icons")
             val targets = (0..1).map { File(directory.root, "file$it") }
             val tasks = targets.mapIndexed { i, file -> nested.addTask(server.url("/file$i").toString(), file.path) }
+            val observed = mutableListOf<SegmentSnapshot>()
             group.start()
             try {
                 val partial = group.snapshot.first { it.downloadedBytes == 4L * block }
                 assertEquals(2L * bytes.size, partial.totalBytes)
                 assertEquals(200.0 / 3, partial.progressPercent!!, 0.0001)
                 for (task in tasks) {
+                    val ranges = task.segmentProgress.value as SegmentProgress.Ranges
+                    assertEquals(listOf(0L, block.toLong(), 2L * block), ranges.segments.map { it.start })
+                    assertEquals(listOf(0L, block.toLong(), block.toLong()), ranges.segments.map { it.downloadedBytes })
+                    observed.add(ranges.segments.first())
                     assertTrue(task.children.isEmpty())
                     assertEquals(2L * block, task.snapshot.value.downloadedBytes)
                 }
@@ -103,6 +108,11 @@ class SegmentDownloadTest {
             }
             group.snapshot.first { it.state == NodeState.Completed }
             assertEquals(2L * bytes.size, nested.snapshot.value.downloadedBytes)
+            assertTrue(observed.all { it.nextOffset == 0L })
+            for (task in tasks) {
+                val ranges = task.segmentProgress.value as SegmentProgress.Ranges
+                assertTrue(ranges.segments.all { it.nextOffset == it.endExclusive })
+            }
             assertEquals(4, global.max)
             assertTrue(files.all { it.max in 1..3 })
             targets.forEach { assertArrayEquals(bytes, it.readBytes()) }
@@ -130,6 +140,8 @@ class SegmentDownloadTest {
             first.snapshot.first { it.downloadedBytes in (block * 2 + 65536L) until bytes.size.toLong() }
             first.stop()
             job.join()
+            val paused = first.segmentProgress.value as SegmentProgress.Ranges
+            assertEquals(first.snapshot.value.downloadedBytes, paused.segments.sumOf { it.downloadedBytes })
             assertFalse(target.exists())
             assertTrue(first.snapshot.value.downloadedBytes < bytes.size)
             first.destroy()
@@ -137,6 +149,8 @@ class SegmentDownloadTest {
             val second = DownloadTask(url, target.path)
             second.download()
             assertEquals(NodeState.Completed, second.getState())
+            val finished = second.segmentProgress.value as SegmentProgress.Ranges
+            assertEquals(bytes.size.toLong(), finished.segments.sumOf { it.downloadedBytes })
             assertTrue(offsets.size == 1 && offsets.single() in 65536 until block)
             assertArrayEquals(bytes, target.readBytes())
         }
@@ -169,6 +183,7 @@ class SegmentDownloadTest {
             val task = group.addTask(server.url("/changing").toString(), target.path)
             task.download()
             assertEquals(NodeState.Completed, task.getState())
+            assertEquals(SegmentProgress.Sequential, task.segmentProgress.value)
             assertEquals(1, completeRequests.get())
             assertArrayEquals(replacement, target.readBytes())
             assertEquals(replacement.size.toLong(), group.getSize())
