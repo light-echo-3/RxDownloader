@@ -41,7 +41,7 @@ class CoroutineDownloadTest {
             val payload = ByteArray(65536) { (it % 251).toByte() }
             val requests = AtomicInteger()
             val queuedRequests = AtomicInteger()
-            val resumedAt = AtomicInteger()
+            val restartRange = CompletableDeferred<String>()
             respond { request ->
                 when {
                     request.path == "/second" -> {
@@ -52,11 +52,8 @@ class CoroutineDownloadTest {
                         .setBody(Buffer().write(payload, 0, 8192))
                         .setHeader("Content-Length", payload.size)
                     else -> {
-                        val start = request.getHeader("Range")!!.removePrefix("bytes=").removeSuffix("-").toInt()
-                        resumedAt.set(start)
-                        MockResponse().setResponseCode(206)
-                            .setHeader("Content-Range", "bytes $start-${payload.lastIndex}/${payload.size}")
-                            .setBody(Buffer().write(payload, start, payload.size - start))
+                        restartRange.complete(request.getHeader("Range")!!)
+                        MockResponse().setBody(Buffer().write(payload))
                     }
                 }
             }
@@ -79,7 +76,7 @@ class CoroutineDownloadTest {
             group.start()
             group.snapshot.first { it.state == NodeState.Completed }
             assertArrayEquals(payload, file("first").readBytes())
-            assertTrue(resumedAt.get() in 1..8192)
+            assertEquals("bytes=0-0", restartRange.await())
             assertEquals(2, requests.get())
             assertEquals(1, queuedRequests.get())
             assertTrue(partial.progressPercent!! < 100)

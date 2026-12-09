@@ -4,6 +4,7 @@ import android.util.Log
 import com.wuzhu.rx.downloader.utils.FilePathUtils
 import com.wuzhu.rx.downloader.utils.MD5Utils
 import java.io.File
+import okio.ByteString
 import java.io.FileInputStream
 
 class DownloadTaskBusiness {
@@ -50,22 +51,16 @@ class DownloadTaskBusiness {
 
     /**
      * 下载完成后，检查md5
-     * 会同时检测 外部传入的md5 和 response header 的 "content-md5"，只要有一个通过，即为检测成功
+     * 校验所有已提供的整文件摘要。
      * @return true:md5检测通过 || 没有md5
      */
     fun checkMd5AfterDownloadComplete(localFile: File, outerServerMd5: String?, contentMd5: String?): Boolean {
         if (outerServerMd5.isNullOrBlank() && contentMd5.isNullOrBlank()) {
             return true
         } //md5为null，不检测
-        val fileMd5 = MD5Utils.calculateMD5(localFile)
-        val contentMd5Hex = MD5Utils.transContentMD5HeaderToHex(contentMd5)
-        if (!contentMd5Hex.isNullOrBlank() && contentMd5Hex.equals(fileMd5, true)) {
-            return true
-        }
-        if (!outerServerMd5.isNullOrBlank() && outerServerMd5.equals(fileMd5, true)) {
-            return true
-        }
-        return false
+        val fileMd5 = MD5Utils.calculateMD5(localFile) ?: return false
+        if (outerServerMd5 != null && !outerServerMd5.equals(fileMd5, true)) return false
+        return contentMd5 == null || ByteString.decodeBase64(contentMd5)?.hex().equals(fileMd5, true)
     }
 
     /**

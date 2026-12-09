@@ -98,6 +98,7 @@ object Downloader {
     @JvmStatic
     fun deleteTempFile(localFile: String, downloadingMd5: String?): Boolean {
         val tempFile = File(FilePathUtils.getTempFileName(localFile, downloadingMd5))
+        DownloadSegments.discard(tempFile)
         if (tempFile.exists()) {
             return tempFile.delete()
         }
