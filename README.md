@@ -1,37 +1,43 @@
 # RxDownloader
 
-基于 Kotlin 协程和 OkHttp 的 Android 下载库。支持 HTTP 断点续传、MD5 校验、自定义请求头和分组并发下载。任务与分组都通过只读 `StateFlow` 提供状态和进度。
+基于 Kotlin 协程和 OkHttp 的 Android 下载库，支持 HTTP 断点续传、MD5 校验、自定义请求头和嵌套下载组。
 
-## 分组下载
+## 下载树
 
 ```kotlin
-val group = Downloader.findOrCreateDownloadGroup("assets", limit = 3)
-val task = group.addTask(url, File(filesDir, "asset.zip").path, weight = 2f)
+val root = Downloader.findOrCreateDownloadGroup("assets", limit = 3)
+val images = root.addGroup("images")
+val icons = images.addGroup("icons")
+val task = icons.addTask(url, File(filesDir, "icon.png").path)
 
 lifecycleScope.launch {
     repeatOnLifecycle(Lifecycle.State.STARTED) {
-        launch { group.progressFlow.collect { renderProgress(it.progress) } }
-        launch { task.stateFlow.collect { renderState(it.state, it.exception) } }
+        root.snapshot.collect { value ->
+            renderProgress(value.downloadedBytes, value.totalBytes, value.progressPercent)
+        }
     }
 }
-group.start()
+root.start()
 ```
 
-`weight` 决定任务在分组总进度中的占比。进度范围为 0–100。新收集者会立即收到最新值，慢速收集者可能跳过中间值。下载失败时，`stateFlow.value` 包含 `State.ERROR` 和异常。
+任务和分组都实现 `INode`。通过 `parent` 和 `children` 遍历树，通过 `snapshot` 观察状态和字节数。分组累加子树中的文件大小和已下载字节数。任一文件的总大小未知时，总大小和百分比均为 `null`。空分组的大小为零，状态为 `Idle`，不影响其他文件的完成判定。
 
-`group.stop()` 暂停正在下载和排队的任务，保留临时文件。`group.start()` 继续未完成的任务。下载组运行期间也可以添加任务。使用完毕可调用 `Downloader.destroyGroup("assets")` 取消任务并移除分组。页面停止收集时，分组可以继续下载。
+分组中有任务运行或排队时，分别优先报告 `Running`、`Queued`。其余情况依次报告失败（含异常）、暂停、尚未启动或全部完成。
+
+`root.start()` 启动整棵树；在运行的分组中新增任务会自动排队。所有后代共享根组的并发上限。`images.stop()` 只暂停该子树，保留临时文件；`images.start()` 恢复下载。`images.destroy()` 将子树从父组移除。使用完根组后，调用 `Downloader.destroyGroup("assets")` 清理注册项并取消下载。
 
 ## 单任务下载
 
 ```kotlin
-val task = DownloadTask().apply { create(url, File(filesDir, "asset.zip").path) }
+val task = DownloadTask(url, File(filesDir, "asset.zip").path)
 lifecycleScope.launch {
     task.download()
-    when (task.stateFlow.value.state) {
-        State.SUCCESS -> openFile(task.localFileName)
-        State.ERROR -> showError(task.stateFlow.value.exception)
+    when (val state = task.getState()) {
+        NodeState.Completed -> openFile(task.localFileName)
+        is NodeState.Failed -> showError(state.cause)
+        else -> Unit
     }
 }
 ```
 
-`download()` 挂起等待任务结束，网络和文件操作在 IO 调度器执行。也可用 `task.start(lifecycleScope)` 取得 `Job`，通过 `job.cancel()` 或 `task.stop()` 取消下载。已有任务运行时，重复启动会复用当前任务。原有的模块名和包名保留，曾经订阅状态或进度的调用方可以改为收集 `stateFlow` 或 `progressFlow`。
+`download()` 挂起等待任务结束。也可用 `task.start(lifecycleScope)` 取得 `Job`，通过 `job.cancel()` 或 `task.stop()` 暂停下载。

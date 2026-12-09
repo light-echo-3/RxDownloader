@@ -1,6 +1,5 @@
 package com.wuzhu.rx.downloader
 
-import com.wuzhu.rx.downloader.model.State
 import com.wuzhu.rx.downloader.utils.FilePathUtils
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.first
@@ -16,12 +15,13 @@ import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
 import java.io.File
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 
 class CoroutineDownloadTest {
     @get:Rule val folder = TemporaryFolder()
     private val server = MockWebServer()
-    private val group = DownloadGroup(1)
+    private val group = DownloadGroup("root", 1)
 
     @After fun close() {
         group.destroy()
@@ -60,26 +60,90 @@ class CoroutineDownloadTest {
                     }
                 }
             }
-            val first = group.addTask(url("first"), file("first").path)
+            val subgroup = group.addGroup("nested").addGroup("assets")
+            val first = subgroup.addTask(url("first"), file("first").path)
             group.start()
-            first.progressFlow.first { it.progress > 0 }
-            val second = group.addTask(url("second"), file("second").path, weight = 3f)
-            val partial = first.progressFlow.value
-            assertEquals(partial.progress / 4, group.getProgress(), 0.001f)
+            first.snapshot.first { it.downloadedBytes > 0 }
+            val second = group.addTask(url("second"), file("second").path)
+            val partial = first.snapshot.value
+            assertNull(group.getProgress())
+            assertEquals(partial.downloadedBytes, group.snapshot.value.downloadedBytes)
+            assertSame(subgroup, first.parent)
+            assertEquals(listOf(first), subgroup.children)
 
             group.stop()
-            assertEquals(State.STOPPED, first.getState())
-            assertEquals(State.STOPPED, second.getState())
+            assertEquals(NodeState.Paused, first.getState())
+            assertEquals(NodeState.Paused, second.getState())
             assertEquals(0, queuedRequests.get())
             assertFalse(file("first").exists())
             group.start()
-            group.stateFlow.first { it.state == State.SUCCESS }
+            group.snapshot.first { it.state == NodeState.Completed }
             assertArrayEquals(payload, file("first").readBytes())
             assertTrue(resumedAt.get() in 1..8192)
             assertEquals(2, requests.get())
             assertEquals(1, queuedRequests.get())
-            assertTrue(partial.progress < 100f)
-            assertEquals(100f, group.progressFlow.value.progress, 0f)
+            assertTrue(partial.progressPercent!! < 100)
+            assertEquals(100.0, group.getProgress()!!, 0.0)
+            assertEquals(payload.size + 1L, group.getSize())
+        }
+    }
+
+    @Test fun nestedProgressUsesBytesAndIgnoresEmptyGroups() = runBlocking {
+        withTimeout(8000) {
+            val assets = group.addGroup("assets")
+            val nested = assets.addGroup("images")
+            val empty = group.addGroup("empty")
+            assertEquals(NodeSnapshot(NodeState.Idle, 0, 0), group.snapshot.value)
+            server.enqueue(MockResponse().setBody("ab"))
+            val small = assets.addTask(url("small"), file("small").path)
+            small.download()
+            server.enqueue(MockResponse().setBody("12345678").throttleBody(2, 1, TimeUnit.SECONDS))
+            nested.addTask(url("large"), file("large").path)
+            assertNull(group.getSize())
+            group.start()
+            val partial = group.snapshot.first { it.totalBytes == 10L && it.downloadedBytes in 3..9 }
+            assertEquals(partial.downloadedBytes * 10.0, partial.progressPercent!!, 0.0)
+            val done = group.snapshot.first { it.state == NodeState.Completed }
+            assertEquals(NodeSnapshot(NodeState.Completed, 10, 10), done)
+            assertEquals(NodeState.Idle, empty.getState())
+        }
+    }
+
+    @Test fun siblingGroupsCannotWriteToTheSameDestination() {
+        val target = file("asset").path
+        val first = group.addGroup("first")
+        val second = group.addGroup("second")
+        first.addTask(url("asset"), target)
+        assertThrows(IllegalArgumentException::class.java) { second.addTask(url("other"), target) }
+        assertTrue(second.children.isEmpty())
+        first.destroy()
+        assertSame(second, second.addTask(url("other"), target).parent)
+    }
+
+    @Test fun destroyingASubtreeReleasesTheRootPermitForItsSibling() = runBlocking {
+        withTimeout(5000) {
+            val entered = CompletableDeferred<Unit>()
+            respond { request ->
+                if (request.path == "/blocked") {
+                    entered.complete(Unit)
+                    MockResponse().setSocketPolicy(SocketPolicy.NO_RESPONSE)
+                } else MockResponse().setChunkedBody("next", 2)
+            }
+            group.start()
+            val branch = group.addGroup("blocked")
+            val leaf = branch.addTask(url("blocked"), file("blocked").path)
+            entered.await()
+            val sibling = group.addGroup("sibling")
+            val next = sibling.addTask(url("next"), file("next").path)
+            assertEquals(NodeState.Queued, next.getState())
+            branch.destroy()
+            assertNull(branch.parent)
+            assertNull(leaf.parent)
+            assertEquals(listOf(sibling), group.children)
+            assertEquals(NodeState.Paused, leaf.getState())
+            group.snapshot.first { it.state == NodeState.Completed }
+            assertEquals(4L, group.getSize())
+            assertEquals("next", file("next").readText())
         }
     }
 
@@ -90,11 +154,11 @@ class CoroutineDownloadTest {
                 entered.complete(Unit)
                 MockResponse().setSocketPolicy(SocketPolicy.NO_RESPONSE)
             }
-            val task = DownloadTask().apply { create(url("blocked"), file("blocked").path) }
+            val task = DownloadTask(url("blocked"), file("blocked").path)
             val caller = launch { task.download() }
             entered.await()
             caller.cancelAndJoin()
-            assertEquals(State.STOPPED, task.getState())
+            assertEquals(NodeState.Paused, task.getState())
             assertFalse(file("blocked").exists())
         }
     }
@@ -115,12 +179,12 @@ class CoroutineDownloadTest {
             val retry = group.addTask(url("retry"), target.path)
             group.addTask(url("ok"), file("ok").path)
             group.start()
-            assertNotNull(group.stateFlow.first { it.state == State.ERROR }.exception)
+            group.snapshot.first { it.state is NodeState.Failed }
             assertTrue(file("ok").exists())
-            assertSame(retry, group.addTask(url("retry"), target.path))
-            group.stateFlow.first { it.state == State.SUCCESS }
+            retry.start()
+            group.snapshot.first { it.state == NodeState.Completed }
             assertArrayEquals(payload, target.readBytes())
-            assertNull(retry.stateFlow.value.exception)
+            assertEquals(NodeState.Completed, retry.getState())
         }
     }
 
@@ -131,7 +195,7 @@ class CoroutineDownloadTest {
                 group.addTask(url("file$index"), file("file$index").path)
             }
             group.start()
-            group.stateFlow.first { it.state == State.SUCCESS }
+            group.snapshot.first { it.state == NodeState.Completed }
             repeat(4) { index -> assertEquals("/file$index", server.takeRequest().path) }
         }
     }
@@ -153,8 +217,8 @@ class CoroutineDownloadTest {
                 Downloader.destroyGroup(key)
                 assertNull(Downloader.findDownloadGroup(key))
                 assertEquals(2, requests.get())
-                assertTrue(tasks.all { it.getState() == State.STOPPED })
-                assertFalse(parallel.hasTasks())
+                assertTrue(tasks.all { it.getState() == NodeState.Paused })
+                assertTrue(parallel.children.isEmpty())
             } finally {
                 Downloader.destroyGroup(key)
             }
@@ -164,12 +228,9 @@ class CoroutineDownloadTest {
     @Test fun checksumFailureLeavesDestinationIntact() = runBlocking {
         server.enqueue(MockResponse().setBody("wrong"))
         val target = file("existing").apply { writeText("old") }
-        val task = DownloadTask().apply {
-            create(url("invalid"), target.path)
-            md5 = "c1a5298f939e87e8f962a5edfc206918"
-        }
+        val task = DownloadTask(url("invalid"), target.path, "c1a5298f939e87e8f962a5edfc206918")
         withTimeout(5000) { task.download() }
-        assertEquals(State.ERROR, task.getState())
+        assertTrue(task.getState() is NodeState.Failed)
         assertEquals("old", target.readText())
         assertFalse(task.isTempFileExists())
     }

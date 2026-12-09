@@ -2,9 +2,6 @@ package com.wuzhu.rx.downloader
 
 import androidx.annotation.Keep
 import com.wuzhu.rx.downloader.exceptions.DownloadException
-import com.wuzhu.rx.downloader.model.State
-import com.wuzhu.rx.downloader.model.TaskProgressModel
-import com.wuzhu.rx.downloader.model.TaskStateModel
 import com.wuzhu.rx.downloader.utils.FilePathUtils
 import com.wuzhu.rx.downloader.utils.MD5Utils
 import kotlinx.coroutines.CancellationException
@@ -12,18 +9,16 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
-import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.job
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.sync.withPermit
 import okhttp3.OkHttpClient
@@ -38,71 +33,62 @@ import kotlin.coroutines.resumeWithException
 
 @Keep
 class DownloadTask internal constructor(
-    private val lock: Any,
-    private val permits: Semaphore,
-    private val owner: CoroutineScope,
-    private val onChange: () -> Unit,
-) {
-    constructor() : this(Any(), Semaphore(1), CoroutineScope(SupervisorJob() + Dispatchers.IO), {})
+    val downloadUrl: String,
+    val localFileName: String,
+    val md5: String?,
+    private val tree: DownloadTree,
+    parent: DownloadGroup?,
+) : INode {
+    constructor(downloadUrl: String, localFileName: String, md5: String? = null) :
+        this(downloadUrl, localFileName, md5, DownloadTree(1), null)
+
+    init {
+        require(downloadUrl.isNotBlank() && localFileName.isNotBlank())
+    }
 
     companion object {
-        private val pendingStates = setOf(State.PREPARE, State.START, State.DOWNLOADING)
+        private val pendingStates = setOf(NodeState.Idle, NodeState.Queued, NodeState.Running)
         private val defaultClient by lazy {
             OkHttpClient.Builder().connectTimeout(15, TimeUnit.SECONDS).build()
         }
         private val contentRange = Regex("""bytes (\d+)-(\d+)/(\d+|\*)""", RegexOption.IGNORE_CASE)
     }
 
-    private val progress = MutableStateFlow(TaskProgressModel(this))
-    private val state = MutableStateFlow(TaskStateModel(this))
-    val progressFlow = progress.asStateFlow()
-    val stateFlow = state.asStateFlow()
+    @Volatile
+    override var parent = parent
+        private set
+    override val children: List<INode> = emptyList()
+    private val temp = File(FilePathUtils.getTempFileName(localFileName, md5))
+    private val current = MutableStateFlow(NodeSnapshot(NodeState.Idle, temp.length(), null))
+    override val snapshot = current.asStateFlow()
 
     private val fileLock = Mutex()
     private var active: Job? = null
-    internal var isDestroyed = false
-        private set
+    private var pendingRuns = 0
+    private val destination = File(localFileName).canonicalFile
+    private var isDestroyed = false
     private val headers = mutableMapOf<String, String>()
     private val business = DownloadTaskBusiness()
-    lateinit var downloadUrl: String
-    lateinit var localFileName: String
-    var weight: Float = 1f
-    var md5: String? = null
     var client: OkHttpClient? = null
         get() = field ?: defaultClient
 
-    fun create(downloadUrl: String, localFileName: String, weight: Float = 1f) {
-        if (downloadUrl.isBlank()) throw DownloadException("下载 URL 为空")
-        if (localFileName.isBlank()) throw DownloadException("本地文件路径为空")
-        if (!weight.isFinite() || weight <= 0) throw DownloadException("任务权重必须是正数")
-        synchronized(lock) {
-            check(active?.isCompleted != false && !isDestroyed)
-            this.downloadUrl = downloadUrl
-            this.localFileName = localFileName
-            this.weight = weight
-            reset(true)
+    init {
+        synchronized(tree) {
+            require(tree.destinations.add(destination)) { "树中已有任务写入 $localFileName" }
         }
     }
 
-    fun getProgress() = progress.value.progress
-    fun getState(): @State Int = state.value.state
+    fun addHeader(key: String, value: String) = synchronized(tree) { headers[key] = value }
+    fun addHeaders(headers: Map<String, String>) = synchronized(tree) { this.headers.putAll(headers) }
 
-    fun addHeader(key: String, value: String) = synchronized(lock) { headers[key] = value }
-    fun addHeaders(headers: Map<String, String>) = synchronized(lock) { this.headers.putAll(headers) }
+    fun isTempFileExists() = temp.exists()
 
-    fun isTempFileExists() = File(FilePathUtils.getTempFileName(localFileName, md5)).exists()
-
-    fun reset(isResetProgress: Boolean) = synchronized(lock) {
-        if (isResetProgress) progress.value = TaskProgressModel(this)
-        setState(State.PREPARE)
-    }
-
-    /** 同一任务运行期间重复调用会返回同一个 Job。下载错误通过 stateFlow 报告。 */
+    /** 同一任务运行期间重复调用会返回同一个 Job。下载错误通过 snapshot 报告。 */
     @JvmOverloads
-    fun start(scope: CoroutineScope = owner): Job = synchronized(lock) {
+    fun start(scope: CoroutineScope = tree.scope): Job = synchronized(tree) {
         check(!isDestroyed) { "任务已销毁" }
         val previous = active
-        if (previous != null && previous.isActive && getState() in pendingStates) {
+        if (previous != null && !previous.isCompleted && !previous.isCancelled && getState() in pendingStates) {
             return previous
         }
         val url = downloadUrl
@@ -110,26 +96,25 @@ class DownloadTask internal constructor(
         val checksum = md5
         val requestHeaders = headers.toMap()
         val httpClient = client!!
-        reset(!isTempFileExists())
         // 在调用线程按入队顺序申请许可，再把网络和文件操作派发到 IO。
         val job = scope.launch(Dispatchers.Unconfined, start = CoroutineStart.LAZY) {
             // 暂停后立即重启时，等上一次关闭文件再打开同一临时文件。
             fileLock.withLock {
-                permits.withPermit {
+                tree.permits.withPermit {
                     withContext(Dispatchers.IO) {
                         val current = coroutineContext.job
                         try {
-                            synchronized(lock) {
+                            synchronized(tree) {
                                 current.ensureActive()
-                                setState(State.START)
+                                updateFromDisk(NodeState.Running)
                             }
                             transfer(current, url, target, checksum, requestHeaders, httpClient)
                         } catch (e: CancellationException) {
                             throw e
                         } catch (e: Exception) {
-                            synchronized(lock) {
+                            synchronized(tree) {
                                 current.ensureActive()
-                                setState(State.ERROR, e)
+                                updateFromDisk(NodeState.Failed(e))
                             }
                         }
                     }
@@ -137,44 +122,58 @@ class DownloadTask internal constructor(
             }
         }
         active = job
+        pendingRuns++
         job.invokeOnCompletion { cause ->
-            synchronized(lock) {
+            synchronized(tree) {
+                pendingRuns--
+                if (isDestroyed && pendingRuns == 0) tree.destinations.remove(destination)
                 if (active === job) {
                     active = null
-                    if (cause is CancellationException && getState() in pendingStates) setState(State.STOPPED)
+                    if (cause is CancellationException && getState() != NodeState.Completed && getState() !is NodeState.Failed) {
+                        updateFromDisk(NodeState.Paused)
+                    }
                 }
             }
         }
+        if (!job.isCancelled) updateFromDisk(NodeState.Queued)
         job.start()
         job
     }
 
-    /** 在调用方的作用域中等待下载，结束状态可从 stateFlow.value 读取。 */
+    /** 在调用方的作用域中等待下载，结束状态可从 snapshot.value 读取。 */
     suspend fun download() = coroutineScope { start(this).join() }
 
-    @Deprecated("在协程中使用 download()", ReplaceWith("download()"))
-    fun startSync() = runBlocking { download() }
-
-    fun stop() = synchronized(lock) {
+    fun stop() = synchronized(tree) {
         active?.cancel()
-        if (getState() in pendingStates) setState(State.STOPPED)
+        if (getState() in pendingStates) updateFromDisk(NodeState.Paused)
     }
 
-    fun destroy() = synchronized(lock) {
+    fun destroy() = synchronized(tree) {
+        if (isDestroyed) return@synchronized
         isDestroyed = true
         stop()
+        if (pendingRuns == 0) tree.destinations.remove(destination)
+        val group = parent
+        parent = null
+        if (group == null) tree.scope.cancel() else group.detach(this)
     }
 
-    private fun setState(value: Int, error: Throwable? = null) {
-        state.value = TaskStateModel(this, value, error)
-        onChange()
+    private fun publish(value: NodeSnapshot) {
+        current.value = value
+        parent?.refresh()
     }
 
-    private fun finish(job: Job, target: File, temp: File? = null) = synchronized(lock) {
+    private fun updateFromDisk(state: NodeState) {
+        val bytes = temp.length()
+        val total = current.value.totalBytes?.takeIf { bytes <= it && temp.exists() }
+        publish(NodeSnapshot(state, bytes, total))
+    }
+
+    private fun finish(job: Job, target: File, temp: File? = null) = synchronized(tree) {
         job.ensureActive()
         if (temp != null && !temp.renameTo(target)) throw DownloadException("临时文件重命名失败")
-        progress.value = TaskProgressModel(this, 100f)
-        setState(State.SUCCESS)
+        val size = target.length()
+        publish(NodeSnapshot(NodeState.Completed, size, size))
     }
 
     private suspend fun transfer(
@@ -182,7 +181,6 @@ class DownloadTask internal constructor(
         requestHeaders: Map<String, String>, httpClient: OkHttpClient,
     ) {
         if (business.checkFileNameTooLong(target.path)) throw DownloadException("本地路径超过 200 个字符")
-        val temp = File(FilePathUtils.getTempFileName(target.path, checksum))
         if (checksum != null) {
             if (business.checkExistedLocalFile(target.path, checksum)) return finish(job, target)
             if (business.checkTempFileIsDownloadComplete(temp, checksum)) return finish(job, target, temp)
@@ -241,13 +239,13 @@ class DownloadTask internal constructor(
         temp.parentFile?.let {
             if (!it.isDirectory && !it.mkdirs() && !it.isDirectory) throw DownloadException("无法创建目录 $it")
         }
-        synchronized(lock) {
-            job.ensureActive()
-            if (start == 0L) progress.value = TaskProgressModel(this)
-            setState(State.DOWNLOADING)
-        }
+        val total = length.takeIf { it >= 0 }
         RandomAccessFile(temp, "rw").use { file ->
-            file.setLength(start)
+            synchronized(tree) {
+                job.ensureActive()
+                file.setLength(start)
+                publish(NodeSnapshot(NodeState.Running, start, total))
+            }
             file.seek(start)
             val input = body.byteStream()
             val buffer = ByteArray(DEFAULT_BUFFER_SIZE)
@@ -257,15 +255,14 @@ class DownloadTask internal constructor(
                 job.ensureActive()
                 val count = input.read(buffer)
                 if (count < 0) break
+                if (total != null && count > total - written) throw DownloadException("响应超过文件总长度")
                 file.write(buffer, 0, count)
                 written += count
                 val now = System.nanoTime()
-                if (length > 0 && (lastUpdate == 0L || now - lastUpdate >= 16_000_000L)) {
-                    synchronized(lock) {
+                if (lastUpdate == 0L || now - lastUpdate >= 16_000_000L) {
+                    synchronized(tree) {
                         job.ensureActive()
-                        val percent = (100.0 * written / length).toFloat().coerceAtMost(100f)
-                        progress.value = TaskProgressModel(this, percent)
-                        onChange()
+                        publish(NodeSnapshot(NodeState.Running, written, total))
                     }
                     lastUpdate = now
                 }

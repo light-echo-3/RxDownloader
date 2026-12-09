@@ -1,9 +1,6 @@
 package com.wuzhu.rx.downloader
 
 import androidx.annotation.Keep
-import com.wuzhu.rx.downloader.model.GroupProgressModel
-import com.wuzhu.rx.downloader.model.GroupStateModel
-import com.wuzhu.rx.downloader.model.State
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -14,99 +11,123 @@ import kotlinx.coroutines.sync.Semaphore
 import okhttp3.OkHttpClient
 import java.io.File
 
+/** 同一棵树共享执行作用域、并发许可和节点更新锁。 */
+internal class DownloadTree(limit: Int) {
+    val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    val permits = Semaphore(limit)
+    val destinations = mutableSetOf<File>()
+}
+
 @Keep
-class DownloadGroup(limit: Int) {
-    lateinit var key: String
-    var client: OkHttpClient? = null
-    private val lock = Any()
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-    private val permits = Semaphore(limit)
-    private val tasks = linkedMapOf<String, DownloadTask>()
+class DownloadGroup private constructor(
+    val key: String,
+    private val tree: DownloadTree,
+    parent: DownloadGroup?,
+    var client: OkHttpClient?,
+) : INode {
+    constructor(key: String, limit: Int = 5, client: OkHttpClient? = null) :
+        this(key, DownloadTree(limit), null, client)
+
+    @Volatile
+    override var parent = parent
+        private set
+    private val members = mutableListOf<INode>()
+    override val children: List<INode> get() = synchronized(tree) { members.toList() }
+
+    private val current = MutableStateFlow(NodeSnapshot(NodeState.Idle, 0, 0))
+    override val snapshot = current.asStateFlow()
     private val headers = mutableMapOf<String, String>()
     private var started = false
     private var destroyed = false
+    private var containsTasks = false
 
-    private val progress = MutableStateFlow(GroupProgressModel(this))
-    private val state = MutableStateFlow(GroupStateModel(this))
-    val progressFlow = progress.asStateFlow()
-    val stateFlow = state.asStateFlow()
-
-    fun create(key: String, client: OkHttpClient? = null) {
-        this.key = key
-        this.client = client
-    }
-
-    fun start() = synchronized(lock) {
+    fun addGroup(key: String): DownloadGroup = synchronized(tree) {
         check(!destroyed) { "下载组已销毁" }
-        if (!started) {
-            started = true
-            tasks.values.forEach { schedule(it) }
-            refresh()
+        require(members.filterIsInstance<DownloadGroup>().none { it.key == key }) { "子组名称重复：$key" }
+        DownloadGroup(key, tree, this, client).also {
+            it.headers.putAll(headers)
+            it.started = started
+            members.add(it)
         }
     }
 
-    fun stop() = synchronized(lock) {
-        started = false
-        tasks.values.forEach { it.stop() }
-    }
+    fun addTask(downloadUrl: String, localFileName: String, md5: String? = null): DownloadTask =
+        synchronized(tree) {
+            check(!destroyed) { "下载组已销毁" }
+            val task = DownloadTask(downloadUrl, localFileName, md5, tree, this)
+            task.client = client
+            task.addHeaders(headers)
+            members.add(task)
+            refresh()
+            if (started) task.start()
+            task
+        }
 
-    fun destroy() = synchronized(lock) {
-        started = false
-        destroyed = true
-        tasks.values.forEach { it.destroy() }
-        tasks.clear()
-        scope.cancel()
-        progress.value = GroupProgressModel(this)
-        state.value = GroupStateModel(this, State.STOPPED)
-    }
-
-    @JvmOverloads
-    fun addTask(
-        downloadUrl: String, localFileName: String, weight: Float = 1f, md5: String? = null,
-    ): DownloadTask = synchronized(lock) {
+    fun start(): Unit = synchronized(tree) {
         check(!destroyed) { "下载组已销毁" }
-        val task = tasks.getOrPut(downloadUrl) {
-            DownloadTask(lock, permits, scope, ::refresh).also {
-                it.create(downloadUrl, localFileName, weight)
-                it.client = client
-                it.addHeaders(headers)
+        started = true
+        for (child in members) {
+            when (child) {
+                is DownloadGroup -> child.start()
+                is DownloadTask -> if (child.getState() != NodeState.Completed || !File(child.localFileName).isFile) {
+                    child.start()
+                }
             }
         }
-        task.md5 = md5
-        if (started) schedule(task)
-        refresh()
-        task
     }
 
-    private fun schedule(task: DownloadTask) {
-        if (task.isDestroyed) return
-        if (task.getState() == State.SUCCESS && File(task.localFileName).exists()) return
-        task.start()
-    }
-
-    // 任务和分组共用同一把锁，确保加权进度和状态来自同一次更新。
-    private fun refresh() {
-        if (destroyed || tasks.isEmpty()) return
-        val members = tasks.values
-        val weight = members.sumOf { it.weight.toDouble() }
-        val percent = members.sumOf { it.getProgress() * it.weight.toDouble() } / weight
-        progress.value = GroupProgressModel(this, percent.toFloat())
-        val groupState = when {
-            members.any { it.getState() == State.DOWNLOADING } -> State.DOWNLOADING
-            members.any { it.getState() == State.START } -> State.START
-            members.any { it.getState() == State.PREPARE } -> if (started) State.START else State.PREPARE
-            else -> members.maxOf { it.getState() }
+    fun stop(): Unit = synchronized(tree) {
+        started = false
+        for (child in members) {
+            when (child) {
+                is DownloadTask -> child.stop()
+                is DownloadGroup -> child.stop()
+            }
         }
-        val error = if (groupState == State.ERROR) {
-            members.first { it.getState() == State.ERROR }.stateFlow.value.exception
-        } else null
-        state.value = GroupStateModel(this, groupState, error)
     }
 
-    fun findTask(url: String): DownloadTask? = synchronized(lock) { tasks[url] }
-    fun hasTasks() = synchronized(lock) { tasks.isNotEmpty() }
-    fun getProgress() = progress.value.progress
-    fun getState(): @State Int = state.value.state
-    fun addHeader(key: String, value: String) = synchronized(lock) { headers[key] = value }
-    fun addHeaders(headers: Map<String, String>) = synchronized(lock) { this.headers.putAll(headers) }
+    fun destroy(): Unit = synchronized(tree) {
+        if (destroyed) return
+        destroyed = true
+        started = false
+        for (child in members.toList()) {
+            when (child) {
+                is DownloadTask -> child.destroy()
+                is DownloadGroup -> child.destroy()
+            }
+        }
+        containsTasks = false
+        current.value = NodeSnapshot(NodeState.Paused, 0, 0)
+        val owner = parent
+        parent = null
+        if (owner == null) tree.scope.cancel() else owner.detach(this)
+    }
+
+    internal fun detach(child: INode) {
+        members.remove(child)
+        refresh()
+    }
+
+    /** 调用方持有树锁。空分组没有文件，不参与祖先的状态判定。 */
+    internal fun refresh() {
+        if (destroyed) return
+        val values = members.filter { it !is DownloadGroup || it.containsTasks }.map { it.snapshot.value }
+        containsTasks = values.isNotEmpty()
+        val state = when {
+            values.isEmpty() -> NodeState.Idle
+            values.any { it.state == NodeState.Running } -> NodeState.Running
+            values.any { it.state == NodeState.Queued } -> NodeState.Queued
+            else -> values.firstOrNull { it.state is NodeState.Failed }?.state ?: when {
+                values.any { it.state == NodeState.Paused } -> NodeState.Paused
+                values.any { it.state == NodeState.Idle } -> NodeState.Idle
+                else -> NodeState.Completed
+            }
+        }
+        val total = if (values.any { it.totalBytes == null }) null else values.sumOf { it.totalBytes!! }
+        current.value = NodeSnapshot(state, values.sumOf { it.downloadedBytes }, total)
+        parent?.refresh()
+    }
+
+    fun addHeader(key: String, value: String) = synchronized(tree) { headers[key] = value }
+    fun addHeaders(headers: Map<String, String>) = synchronized(tree) { this.headers.putAll(headers) }
 }

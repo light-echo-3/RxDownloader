@@ -18,8 +18,10 @@ class MainActivity : AppCompatActivity() {
         val progress = findViewById<TextView>(R.id.download_progress)
         lifecycleScope.launch {
             repeatOnLifecycle(Lifecycle.State.STARTED) {
-                group.progressFlow.collect {
-                    progress.text = getString(R.string.download_progress, it.progress.toInt())
+                group.snapshot.collect {
+                    progress.text = it.progressPercent?.let { percent ->
+                        getString(R.string.download_progress, percent.toInt())
+                    } ?: getString(R.string.download_bytes, it.downloadedBytes)
                 }
             }
         }

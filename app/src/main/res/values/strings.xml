@@ -1,4 +1,5 @@
 <resources>
     <string name="app_name">RxDownloader</string>
     <string name="download_progress">%1$d%%</string>
+    <string name="download_bytes">%1$d B</string>
 </resources>

@@ -36,8 +36,7 @@ object Downloader {
         if (downloadGroups.containsKey(key)) {
             throw DownloadException("key重复：：以key=$key 创建的任务已经存在")
         }
-        val downloadGroup = DownloadGroup(limit)
-        downloadGroup.create(key, client)
+        val downloadGroup = DownloadGroup(key, limit, client)
         downloadGroups[key] = downloadGroup
         return downloadGroup
     }
