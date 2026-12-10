@@ -17,6 +17,17 @@ internal class DownloadSegments private constructor(
     val version: Representation,
     val segments: List<DownloadSegment>,
 ) {
+    var crc64: ULong? = null
+        private set
+
+    @Synchronized
+    fun rememberCrc64(value: ULong?) {
+        if (value == null || crc64 == value) return
+        if (crc64 != null) throw ChecksumMismatch("同一版本的分块响应包含不同的 CRC64")
+        crc64 = value
+        save()
+    }
+
     val downloaded: Long get() = segments.sumOf { it.nextOffset - it.start }
 
     fun snapshot() = SegmentProgress.Ranges(Collections.unmodifiableList(segments.map {
@@ -50,6 +61,10 @@ internal class DownloadSegments private constructor(
                 out.writeLong(segment.start)
                 out.writeLong(segment.endExclusive)
                 out.writeLong(segment.nextOffset)
+            }
+            crc64?.let {
+                out.writeByte(1)
+                out.writeLong(it.toLong())
             }
             out.flush()
             file.fd.sync()
@@ -109,7 +124,14 @@ internal class DownloadSegments private constructor(
                 expected = range.endExclusive
                 range
             }
-            return if (expected == version.size && input.read() == -1) DownloadSegments(file, version, ranges) else null
+            if (expected != version.size) return null
+            val plan = DownloadSegments(file, version, ranges)
+            when (input.read()) {
+                -1 -> return plan // Existing checkpoints may contain just the ranges.
+                1 -> plan.crc64 = input.readLong().toULong()
+                else -> return null
+            }
+            return plan.takeIf { input.read() == -1 }
         }
     }
 }

@@ -1,5 +1,6 @@
 package com.wuzhu.rx.downloader
 
+import com.wuzhu.rx.downloader.utils.FilePathUtils
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
@@ -168,8 +169,9 @@ class SegmentDownloadTest {
                         assertEquals("old destination", target.readText())
                         completeRequests.incrementAndGet()
                         MockResponse().setBody(Buffer().write(replacement))
+                            .setHeader(OssCrc64.HEADER, "8210113651987602450")
                     }
-                    bounds(req) == 0..0 -> part(0..0)
+                    bounds(req) == 0..0 -> part(0..0).setHeader(OssCrc64.HEADER, "4146849319335415756")
                     bounds(req).first == 0 -> {
                         waiting.countDown()
                         MockResponse().setSocketPolicy(SocketPolicy.NO_RESPONSE)
@@ -187,6 +189,107 @@ class SegmentDownloadTest {
             assertEquals(1, completeRequests.get())
             assertArrayEquals(replacement, target.readBytes())
             assertEquals(replacement.size.toLong(), group.getSize())
+        }
+    }
+
+    @Test fun completeResponseUsesContentMd5EvenWithInvalidCrc64() = runBlocking {
+        val target = File(directory.root, "full-md5")
+        val validMd5 = "JfnnlDI7RTiF9RgfG2JNCw==" // MD5 of "123456789", Base64.
+        for (correct in listOf(false, true)) {
+            target.writeText("previous")
+            server.enqueue(MockResponse().setBody("123456789")
+                .setHeader("Content-MD5", if (correct) validMd5 else "AAAAAAAAAAAAAAAAAAAAAA==")
+                .setHeader(OssCrc64.HEADER, if (correct) "invalid" else "11051210869376104954"))
+            val task = DownloadTask(server.url("/full").toString(), target.path)
+            task.download()
+            if (correct) {
+                assertEquals(NodeState.Completed, task.getState())
+                assertEquals("123456789", target.readText())
+            } else {
+                assertTrue(task.getState() is NodeState.Failed)
+                assertEquals("previous", target.readText())
+            }
+        }
+    }
+
+    @Test fun rangedDownloadWithExpectedMd5IgnoresProbeAndPartCrc64() = runBlocking {
+        dispatch { req ->
+            val range = bounds(req)
+            part(range).setHeader(OssCrc64.HEADER, if (range == 0..0) "invalid" else "0")
+        }
+        val target = File(directory.root, "range-md5")
+        val md5 = okio.ByteString.of(*bytes).md5().hex()
+        val task = DownloadTask(server.url("/range").toString(), target.path, md5)
+        withTimeout(8000) { task.download() }
+        assertEquals(NodeState.Completed, task.getState())
+        assertArrayEquals(bytes, target.readBytes())
+    }
+
+    @Test fun sequentialCrc64ChecksUnsignedValueBeforePublishing() = runBlocking {
+        val target = File(directory.root, "sequential-crc")
+        val expected = "11051210869376104954" // CRC-64/XZ check vector for "123456789".
+        for (header in listOf("1", "invalid", "18446744073709551616", expected)) {
+            target.writeText("original")
+            server.enqueue(MockResponse().setBody("123456789").setHeader(OssCrc64.HEADER, header))
+            val task = DownloadTask(server.url("/crc").toString(), target.path)
+            task.download()
+            if (header == expected) {
+                assertEquals(NodeState.Completed, task.getState())
+                assertEquals("123456789", target.readText())
+            } else {
+                assertTrue(task.getState() is NodeState.Failed)
+                assertEquals("original", target.readText())
+                assertFalse(task.isTempFileExists())
+            }
+        }
+    }
+
+    @Test fun restoredRangesVerifySavedCrcEvenWhenNewProbeOmitsHeader() = runBlocking {
+        val url = server.url("/restored").toString()
+        val target = File(directory.root, "restored").apply { writeText("previous") }
+        val temp = File(FilePathUtils.getTempFileName(target.path, null))
+        val plan = DownloadSegments.open(temp, Representation(url, tag, 9))
+        plan.rememberCrc64(11051210869376104954uL)
+        temp.writeText("123456780")
+        plan.commit(plan.segments.single(), 9) { _, _, _ -> }
+        server.enqueue(MockResponse().setResponseCode(206).setHeader("ETag", tag)
+            .setHeader("Content-Range", "bytes 0-0/9").setBody("1"))
+        val task = DownloadTask(url, target.path)
+        withTimeout(5000) { task.download() }
+        assertTrue(task.getState() is NodeState.Failed)
+        assertEquals("previous", target.readText())
+        assertFalse(temp.exists())
+        assertFalse(DownloadSegments.checkpoint(temp).exists())
+    }
+
+    @Test fun rangeCrc64FromProbeOrPartChecksAssembledFile() = runBlocking {
+        withTimeout(10000) {
+            val valid = "4146849319335415756"
+            val cases = listOf(null to valid, valid to null, null to "0", "0" to null, valid to "0")
+            for ((probeCrc, segmentCrc) in cases) {
+                dispatch { req ->
+                    val range = bounds(req)
+                    part(range).apply {
+                        val crc = when {
+                            range == 0..0 -> probeCrc
+                            range.first == block -> segmentCrc
+                            else -> null
+                        }
+                        if (crc != null) setHeader(OssCrc64.HEADER, crc)
+                    }
+                }
+                val target = File(directory.root, "range-crc").apply { writeText("previous") }
+                val task = DownloadTask(server.url("/ranges").toString(), target.path)
+                task.download()
+                if (probeCrc == "0" || segmentCrc == "0") {
+                    assertTrue(task.getState() is NodeState.Failed)
+                    assertEquals("previous", target.readText())
+                    assertFalse(task.isTempFileExists())
+                } else {
+                    assertEquals(NodeState.Completed, task.getState())
+                    assertArrayEquals(bytes, target.readBytes())
+                }
+            }
         }
     }
 

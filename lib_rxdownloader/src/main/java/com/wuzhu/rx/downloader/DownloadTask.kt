@@ -149,6 +149,7 @@ class DownloadTask internal constructor(
         if (!cached) {
             val transfer = RangeTransfer(
                 httpClient, downloadUrl, requestHeaders, tree.permits, temp,
+                hasExpectedMd5 = !md5.isNullOrBlank(),
                 onRunning = {
                     synchronized(tree) {
                         run.ensureActive()
@@ -166,18 +167,26 @@ class DownloadTask internal constructor(
                     }
                 },
             )
-            val digest = transfer.download()
-            withContext(Dispatchers.IO) {
-                if (!business.checkMd5AfterDownloadComplete(temp, md5, digest)) {
-                    DownloadSegments.discard(temp)
-                    temp.delete()
-                    synchronized(tree) {
-                        run.ensureActive()
-                        currentSegments.value = SegmentProgress.Pending
-                        publish(NodeSnapshot(NodeState.Running, 0, null))
+            try {
+                val checksums = transfer.download()
+                withContext(Dispatchers.IO) {
+                    if (!md5.isNullOrBlank() || checksums.contentMd5 != null) {
+                        if (!business.checkMd5AfterDownloadComplete(temp, md5, checksums.contentMd5)) {
+                            throw ChecksumMismatch("下载文件 MD5 校验失败")
+                        }
+                    } else {
+                        checksums.crc64?.let { OssCrc64.verify(temp, it, run) }
                     }
-                    throw DownloadException("下载文件 MD5 校验失败")
                 }
+            } catch (error: ChecksumMismatch) {
+                DownloadSegments.discard(temp)
+                temp.delete()
+                synchronized(tree) {
+                    run.ensureActive()
+                    currentSegments.value = SegmentProgress.Pending
+                    publish(NodeSnapshot(NodeState.Running, 0, null))
+                }
+                throw error
             }
         }
         synchronized(tree) {

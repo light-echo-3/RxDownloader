@@ -20,6 +20,8 @@ import java.net.ProtocolException
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 
+internal data class FileChecksums(val contentMd5: String? = null, val crc64: ULong? = null)
+
 /** One transfer attempt. All HTTP calls, including discovery and fallback, acquire a root permit. */
 internal class RangeTransfer(
     private val client: OkHttpClient,
@@ -27,6 +29,7 @@ internal class RangeTransfer(
     headers: Map<String, String>,
     private val permits: Semaphore,
     private val temp: File,
+    private val hasExpectedMd5: Boolean,
     private val onRunning: () -> Unit,
     private val progress: (Long, Long?, SegmentProgress) -> Unit,
 ) {
@@ -39,13 +42,12 @@ internal class RangeTransfer(
 
     private class UnsafeRange : IOException()
     private sealed interface Probe {
-        data class Version(val value: Representation) : Probe
-        data class Full(val contentMd5: String?) : Probe
+        data class Version(val value: Representation, val crc64: ULong?) : Probe
+        data class Full(val checksums: FileChecksums) : Probe
         object Fallback : Probe
     }
 
-    /** Returns a whole-body Content-MD5 only when one was provided on a full response. */
-    suspend fun download(): String? {
+    suspend fun download(): FileChecksums {
         val probe = try {
             request(base.newBuilder().header("Range", "bytes=0-0").build()) { job, response ->
                 ensureDirectory()
@@ -60,11 +62,10 @@ internal class RangeTransfer(
             Probe.Fallback
         }
         when (probe) {
-            is Probe.Full -> return probe.contentMd5
+            is Probe.Full -> return probe.checksums
             is Probe.Version -> {
                 try {
-                    downloadRanges(probe.value)
-                    return null
+                    return downloadRanges(probe)
                 } catch (_: UnsafeRange) {
                     // coroutineScope has cancelled and joined all writers before reusing the file.
                 }
@@ -89,11 +90,14 @@ internal class RangeTransfer(
         if (body.contentLength() !in -1L..1L || input.read() < 0 || input.read() != -1) {
             throw UnsafeRange()
         }
-        return Probe.Version(Representation(response.request().url().toString(), etag, size))
+        return Probe.Version(Representation(response.request().url().toString(), etag, size), crc64For(response))
     }
 
-    private suspend fun downloadRanges(version: Representation) {
-        val plan = withContext(Dispatchers.IO) { DownloadSegments.open(temp, version) }
+    private suspend fun downloadRanges(probe: Probe.Version): FileChecksums {
+        val version = probe.value
+        val plan = withContext(Dispatchers.IO) {
+            DownloadSegments.open(temp, version).also { it.rememberCrc64(probe.crc64) }
+        }
         progress(plan.downloaded, version.size, plan.snapshot())
         coroutineScope {
             for (segment in plan.segments) {
@@ -101,6 +105,7 @@ internal class RangeTransfer(
             }
         }
         if (plan.downloaded != version.size || temp.length() != version.size) throw UnsafeRange()
+        return FileChecksums(crc64 = plan.crc64)
     }
 
     private suspend fun downloadSegment(plan: DownloadSegments, segment: DownloadSegment) {
@@ -123,6 +128,7 @@ internal class RangeTransfer(
                 !expected.equals(response.header("Content-Range"), ignoreCase = true) || !identity(response) ||
                 (body.contentLength() >= 0 && body.contentLength() != segment.endExclusive - offset)) throw UnsafeRange()
 
+            plan.rememberCrc64(crc64For(response))
             RandomAccessFile(temp, "rw").use { file ->
                 file.seek(offset)
                 val input = body.byteStream()
@@ -154,7 +160,7 @@ internal class RangeTransfer(
         }
     }
 
-    private fun writeFull(job: Job, response: Response): String? {
+    private fun writeFull(job: Job, response: Response): FileChecksums {
         if (!identity(response) || response.header("Content-Range") != null) throw IOException("无效的完整文件响应")
         val body = response.body() ?: throw IOException("响应体为空")
         val total = body.contentLength().takeIf { it >= 0 }
@@ -177,8 +183,12 @@ internal class RangeTransfer(
             if (total != null && written != total) throw IOException("完整响应长度不匹配")
             file.fd.sync()
         }
-        return response.header("Content-MD5")
+        val contentMd5 = response.header("Content-MD5")?.takeIf { it.isNotBlank() }
+        return FileChecksums(contentMd5, if (contentMd5 == null) crc64For(response) else null)
     }
+
+    private fun crc64For(response: Response): ULong? =
+        if (hasExpectedMd5) null else OssCrc64.parse(response.header(OssCrc64.HEADER))
 
     private fun ensureDirectory() {
         temp.parentFile?.let {
