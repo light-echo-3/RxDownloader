@@ -1,5 +1,6 @@
 package com.wuzhu.rx.downloader.utils
 
+import okio.ByteString
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.ensureActive
 import java.io.File
@@ -12,7 +13,9 @@ object MD5Utils {
     private val logger = Logger.getLogger("RxDownloader")
 
     @JvmOverloads
-    fun calculateMD5(file: File, job: Job? = null): String {
+    fun calculateMD5(file: File, job: Job? = null): String = digest(file, job).hex()
+
+    internal fun digest(file: File, job: Job?): ByteString {
         val digest = MessageDigest.getInstance("MD5")
         var computeNanos = 0L
         FileInputStream(file).use { input ->
@@ -29,15 +32,9 @@ object MD5Utils {
         val start = System.nanoTime()
         val md5sum = digest.digest()
         computeNanos += System.nanoTime() - start
-        val hexChars = CharArray(md5sum.size * 2)
-        for (i in md5sum.indices) {
-            val v = md5sum[i].toInt() and 0xFF
-            hexChars[i * 2] = "0123456789abcdef"[v ushr 4]
-            hexChars[i * 2 + 1] = "0123456789abcdef"[v and 0x0F]
-        }
-        val actual = String(hexChars)
+        val actual = ByteString.of(*md5sum)
         val millis = String.format(Locale.US, "%.3f", computeNanos / 1_000_000.0)
-        logger.info("MD5 file=${file.name} bytes=${file.length()} actual=$actual md5ComputeMs=$millis")
+        logger.info("MD5 file=${file.name} bytes=${file.length()} actual=${actual.hex()} md5ComputeMs=$millis")
         return actual
     }
 }

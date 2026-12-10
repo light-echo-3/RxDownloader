@@ -1,8 +1,8 @@
 package com.wuzhu.rx.downloader
 
 import androidx.annotation.Keep
-import com.wuzhu.rx.downloader.exceptions.DownloadException
 import com.wuzhu.rx.downloader.utils.MD5Utils
+import com.wuzhu.rx.downloader.exceptions.DownloadException
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
@@ -54,6 +54,8 @@ class DownloadTask internal constructor(
     val segmentProgress = currentSegments.asStateFlow()
 
     private val fileLock = Mutex()
+    private var publishedChecksum: FileChecksum? = null
+    private var publishedSize: Long? = null
     private var lastRun: Job? = null
     private var pendingRuns = 0
     private val destination = files.target
@@ -73,15 +75,12 @@ class DownloadTask internal constructor(
 
     fun isTempFileExists() = temp.exists()
 
-    /** 返回任务持有的 Job。正在执行或目标文件仍存在且已完成时，复用上一次 Job。 */
+    /** 返回任务持有的 Job。正在执行时复用 Job；已完成任务在 IO 线程复验本地文件。 */
     fun start(): Job = synchronized(tree) {
         check(!isDestroyed) { "任务已销毁" }
         val previous = lastRun
         val state = getState()
-        if (previous != null) {
-            if (state in activeStates && !previous.isCancelled) return previous
-            if (state == NodeState.Completed && destination.isFile) return previous
-        }
+        if (previous != null && state in activeStates && !previous.isCancelled) return previous
         val requestHeaders = headers.toMap()
         val httpClient = client!!
         // 在调用线程按入队顺序申请许可，再把网络和文件操作派发到 IO。
@@ -151,9 +150,15 @@ class DownloadTask internal constructor(
 
     private suspend fun transfer(run: Job, httpClient: OkHttpClient, requestHeaders: Map<String, String>) {
         val target = files.target
-        if (localFileName.length > 200) throw DownloadException("本地路径超过 200 个字符")
-        val cached = !md5.isNullOrBlank() && withContext(Dispatchers.IO) {
-            target.isFile && md5.equals(MD5Utils.calculateMD5(target, run), ignoreCase = true)
+        var checksum = publishedChecksum
+        val cached = (!md5.isNullOrBlank() || checksum != null) && withContext(Dispatchers.IO) {
+            if (!target.isFile || (publishedSize != null && target.length() != publishedSize)) return@withContext false
+            try {
+                FileChecksum.verify(target, md5, checksum, run)
+                true
+            } catch (_: ChecksumMismatch) {
+                false
+            }
         }
         if (!cached) {
             val transfer = RangeTransfer(
@@ -169,16 +174,23 @@ class DownloadTask internal constructor(
                 },
                 progress = { bytes, total, segments ->
                     synchronized(tree) {
-                        run.ensureActive()
-                        currentSegments.value = segments
-                        publish(NodeSnapshot(NodeState.Running, bytes, total))
+                        if (lastRun === run) {
+                            currentSegments.value = segments
+                            val state = if (run.isActive) NodeState.Running else NodeState.Paused
+                            publish(NodeSnapshot(state, bytes, total))
+                        }
                     }
                 },
             )
             try {
-                val checksum = transfer.download()
+                checksum = transfer.download()
                 withContext(Dispatchers.IO) {
-                    FileChecksum.verify(temp, md5, checksum, run)
+                    if (md5.isNullOrBlank() && checksum == null) {
+                        // No server digest: remember the content we actually publish for later cache checks.
+                        checksum = FileChecksum.Md5(MD5Utils.digest(temp, run).base64())
+                    } else {
+                        FileChecksum.verify(temp, md5, checksum, run)
+                    }
                 }
             } catch (error: ChecksumMismatch) {
                 files.deletePartial()
@@ -195,7 +207,9 @@ class DownloadTask internal constructor(
             if (!cached && !temp.renameTo(target)) throw DownloadException("临时文件重命名失败")
             DownloadSegments.checkpoint(temp).delete()
             if (cached) currentSegments.value = SegmentProgress.Cached
+            publishedChecksum = checksum
             val size = target.length()
+            publishedSize = size
             publish(NodeSnapshot(NodeState.Completed, size, size))
         }
     }

@@ -15,6 +15,7 @@ import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
 import java.io.File
+import java.io.IOException
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
@@ -37,6 +38,86 @@ class CoroutineDownloadTest {
         })
     }
 
+    @Test fun stagingFilesAndCleanupNeverOverwriteLegacyLookingBusinessFiles(): Unit = runBlocking {
+        val target = file("a")
+        val business = file("a.tmp.nomd5")
+        val adjacentCheckpoint = file("a.tmp.nomd5.ranges").apply { writeText("user checkpoint") }
+        server.enqueue(MockResponse().setBody("business"))
+        DownloadTask(url("business"), business.path).download()
+        server.enqueue(MockResponse().setBody("asset"))
+        val task = DownloadTask(url("asset"), target.path)
+        task.download()
+        assertEquals(NodeState.Completed, task.getState())
+        assertEquals("asset", target.readText())
+        val temp = File(FilePathUtils.getTempFileName(target.path, null))
+        assertEquals(".rxdownloader", temp.parentFile!!.name)
+        temp.writeText("abandoned")
+        assertTrue(Downloader.deleteTempFile(target.path, null))
+        assertEquals("business", business.readText())
+        assertEquals("user checkpoint", adjacentCheckpoint.readText())
+        assertThrows(IllegalArgumentException::class.java) { DownloadTask(url("reserved"), temp.path) }
+    }
+
+    @Test fun pausingSequentialDownloadFlushesWrittenBytesToTheGroup() = runBlocking {
+        withTimeout(5000) {
+            val target = file("pause-before-next-report")
+            val length = 65536L
+            server.enqueue(MockResponse().setBody(Buffer().write(ByteArray(length.toInt())))
+                .setHeader("Content-Length", length * 4))
+            val task = group.addTask(url("slow"), target.path)
+            val job = task.start()
+            val temp = File(FilePathUtils.getTempFileName(target.path, null))
+            while (temp.length() != length) delay(5)
+            task.stop()
+            job.join()
+            assertEquals(NodeState.Paused, task.getState())
+            assertEquals(length, task.snapshot.value.downloadedBytes)
+            assertEquals(length, group.snapshot.value.downloadedBytes)
+            assertFalse(target.exists())
+        }
+    }
+
+    @Test fun completedTaskRechecksTruncationAndEqualLengthReplacement() = runBlocking {
+        withTimeout(8000) {
+            for (md5 in listOf(null, "25f9e794323b453885f5181f1b624d0b")) {
+                val target = file("cache-$md5")
+                val original = "123456789"
+                val task = DownloadTask(url("A"), target.path, md5)
+                server.enqueue(MockResponse().setBody(original))
+                task.download()
+                val initialRequests = server.requestCount
+                task.download()
+                assertEquals(initialRequests, server.requestCount)
+                val timestamp = target.lastModified()
+                server.enqueue(MockResponse().setBody("987654321"))
+                DownloadTask(url("B"), target.path).download()
+                assertTrue(target.setLastModified(timestamp))
+                server.enqueue(MockResponse().setBody(original))
+                task.download()
+                assertEquals(original, target.readText())
+                target.writeText("1")
+                server.enqueue(MockResponse().setBody(original))
+                task.download()
+                assertEquals(original, target.readText())
+                assertEquals(initialRequests + 3, server.requestCount)
+            }
+        }
+    }
+
+    @Test fun legalLongPathsKeepTheFilesystemErrorForAnInvalidDestination() = runBlocking {
+        val target = File(file("deep-directory"), "x".repeat(230))
+        assertTrue(target.path.length > 200)
+        server.enqueue(MockResponse().setBody("long path"))
+        val task = DownloadTask(url("long"), target.path)
+        task.download()
+        assertEquals(NodeState.Completed, task.getState())
+        assertEquals("long path", target.readText())
+        val invalid = DownloadTask(url("bad-parent"), File(target, "child").path)
+        server.enqueue(MockResponse().setBody("child"))
+        invalid.download()
+        assertTrue((invalid.getState() as NodeState.Failed).cause is IOException)
+    }
+
     @Test fun independentTreesTasksAndCleanupShareActiveFileOwnership() = runBlocking {
         withTimeout(5000) {
             val entered = CompletableDeferred<Unit>()
@@ -51,13 +132,13 @@ class CoroutineDownloadTest {
             val owner = group.addTask(url("owner"), target.path)
             val running = owner.start()
             entered.await()
-            val temp = File(FilePathUtils.getTempFileName(target.path, null)).apply { writeText("saved") }
+            val temp = File(FilePathUtils.getTempFileName(target.path, null)).also { it.parentFile!!.mkdirs() }.apply { writeText("saved") }
             val rivalGroup = DownloadGroup("rival")
             try {
                 val rival = rivalGroup.addTask(url("rival"), alias)
-                val sidecarTarget = DownloadTask(url("sidecar"), temp.path)
+                assertThrows(IllegalArgumentException::class.java) { DownloadTask(url("sidecar"), temp.path) }
                 val standalone = DownloadTask(url("standalone"), alias)
-                for (task in listOf(rival, standalone, sidecarTarget)) {
+                for (task in listOf(rival, standalone)) {
                     task.download()
                     assertTrue(task.getState() is NodeState.Failed)
                 }
@@ -283,7 +364,9 @@ class CoroutineDownloadTest {
             group.start()
             group.snapshot.first { it.state == NodeState.Completed }
             val finished = first.start()
-            assertSame(finished, first.start())
+            finished.join()
+            first.start().join()
+            assertEquals(3, server.requestCount)
             group.stop()
             assertEquals(NodeState.Completed, first.getState())
             assertEquals(3, server.requestCount)
@@ -308,7 +391,7 @@ class CoroutineDownloadTest {
                 }
             }
             val target = file("retry")
-            File(FilePathUtils.getTempFileName(target.path, null)).writeBytes(ByteArray(100))
+            File(FilePathUtils.getTempFileName(target.path, null)).also { it.parentFile!!.mkdirs() }.writeBytes(ByteArray(100))
             val retry = group.addTask(url("retry"), target.path)
             group.addTask(url("ok"), file("ok").path)
             group.start()

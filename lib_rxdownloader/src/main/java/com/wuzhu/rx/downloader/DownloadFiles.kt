@@ -7,17 +7,24 @@ import java.io.IOException
 /** A transfer and external cleanup take the same process-wide reservation, including sidecars. */
 internal class DownloadFiles(path: String, md5: String?) {
     val target = File(path).canonicalFile
-    val temp = File(FilePathUtils.getTempFileName(target.path, md5)).canonicalFile
-    private val checkpoint = DownloadSegments.checkpoint(temp).canonicalFile
-    private val staging = File(checkpoint.path + ".new").canonicalFile
-    private val paths = setOf(target, temp, checkpoint, staging)
-
-    fun acquire(): Boolean = synchronized(inUse) {
-        if (paths.any { it in inUse }) return false
-        inUse.addAll(paths)
+    val temp = File(FilePathUtils.getTempFileName(target.path, md5))
+    private val checkpoint = DownloadSegments.checkpoint(temp)
+    private val staging = File(checkpoint.path + ".new")
+    init {
+        require(target.parentFile != null && target.path.split(File.separatorChar).none { it.equals(FilePathUtils.WORK_DIR, ignoreCase = true) }) {
+            "目标文件不能位于下载器保留目录内：$path"
+        }
     }
 
-    fun release() = synchronized(inUse) { inUse.removeAll(paths) }
+    // The destination is the shared key even when two callers supply different MD5 values.
+    fun acquire(): Boolean {
+        for (file in listOf(temp, checkpoint, staging)) {
+            if (file.canonicalFile != file) throw IOException("下载工作路径不能是符号链接：$file")
+        }
+        return synchronized(inUse) { inUse.add(target) }
+    }
+
+    fun release() = synchronized(inUse) { inUse.remove(target) }
 
     fun deletePartial(): Boolean {
         DownloadSegments.discard(temp)

@@ -16,7 +16,7 @@ import okhttp3.Response
 import java.io.File
 import java.io.IOException
 import java.io.RandomAccessFile
-import java.net.ProtocolException
+import java.io.EOFException
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 
@@ -69,8 +69,6 @@ internal class RangeTransfer(
             }
             Probe.Fallback -> Unit
         }
-        withContext(Dispatchers.IO) { DownloadSegments.discard(temp) }
-        progress(0, null, SegmentProgress.Sequential)
         return request(base) { job, response ->
             if (response.code() != 200) throw IOException("完整下载返回 HTTP ${response.code()}")
             writeFull(job, response)
@@ -84,9 +82,9 @@ internal class RangeTransfer(
         if (size <= 0 || !STRONG_ETAG.matches(etag) || !identity(response)) throw UnsafeRange()
         val body = response.body() ?: throw UnsafeRange()
         val input = body.byteStream()
-        if (body.contentLength() !in -1L..1L || input.read() < 0 || input.read() != -1) {
-            throw UnsafeRange()
-        }
+        if (body.contentLength() != -1L && body.contentLength() != 1L) throw UnsafeRange()
+        if (input.read() < 0) throw EOFException("探测响应提前结束")
+        if (input.read() != -1) throw UnsafeRange()
         val version = Representation(response.request().url().toString(), etag, size)
         return Probe.Version(version, FileChecksum.from(response, wholeBody = size == 1L))
     }
@@ -102,7 +100,9 @@ internal class RangeTransfer(
                 if (segment.nextOffset < segment.endExclusive) launch { downloadSegment(plan, segment) }
             }
         }
-        if (plan.downloaded != version.size || temp.length() != version.size) throw UnsafeRange()
+        if (plan.downloaded != version.size || temp.inputStream().use { it.channel.size() } != version.size) {
+            throw IOException("已下载区间与临时文件长度不一致")
+        }
         return plan.checksum
     }
 
@@ -138,7 +138,7 @@ internal class RangeTransfer(
                     job.ensureActive()
                     val remaining = minOf(buffer.size.toLong(), segment.endExclusive - position).toInt()
                     val count = input.read(buffer, 0, remaining)
-                    if (count < 0) throw UnsafeRange()
+                    if (count < 0) throw EOFException("分块响应提前结束")
                     file.write(buffer, 0, count)
                     position += count
                     val now = System.nanoTime()
@@ -162,24 +162,36 @@ internal class RangeTransfer(
         if (!identity(response) || response.header("Content-Range") != null) throw IOException("无效的完整文件响应")
         val body = response.body() ?: throw IOException("响应体为空")
         val total = body.contentLength().takeIf { it >= 0 }
-        DownloadSegments.discard(temp)
         RandomAccessFile(temp, "rw").use { file ->
+            job.ensureActive()
+            DownloadSegments.discard(temp)
             file.setLength(0)
             progress(0, total, SegmentProgress.Sequential)
             val buffer = ByteArray(DEFAULT_BUFFER_SIZE)
             val input = body.byteStream()
             var written = 0L
-            while (true) {
-                job.ensureActive()
-                val count = input.read(buffer)
-                if (count < 0) break
-                if (total != null && count > total - written) throw IOException("完整响应超过声明长度")
-                file.write(buffer, 0, count)
-                written += count
-                progress(written, total, SegmentProgress.Sequential)
+            var reported = 0L
+            var lastReport = System.nanoTime()
+            try {
+                while (true) {
+                    job.ensureActive()
+                    val count = input.read(buffer)
+                    if (count < 0) break
+                    if (total != null && count > total - written) throw IOException("完整响应超过声明长度")
+                    file.write(buffer, 0, count)
+                    written += count
+                    val now = System.nanoTime()
+                    if (reported == 0L || written - reported >= PROGRESS_BYTES || now - lastReport >= PROGRESS_NANOS) {
+                        progress(written, total, SegmentProgress.Sequential)
+                        reported = written
+                        lastReport = now
+                    }
+                }
+                if (total != null && written != total) throw EOFException("完整响应提前结束")
+                file.fd.sync()
+            } finally {
+                if (written != reported) progress(written, total, SegmentProgress.Sequential)
             }
-            if (total != null && written != total) throw IOException("完整响应长度不匹配")
-            file.fd.sync()
         }
         return FileChecksum.from(response, wholeBody = true)
     }
@@ -205,7 +217,6 @@ internal class RangeTransfer(
                             consume(job, response)
                         } catch (e: Exception) {
                             call.cancel()
-                            if (response.code() == 206 && e is ProtocolException) throw UnsafeRange()
                             throw e
                         }
                     }
@@ -220,6 +231,8 @@ internal class RangeTransfer(
     private fun identity(response: Response) = response.header("Content-Encoding", "identity").equals("identity", true)
 
     companion object {
+        private const val PROGRESS_BYTES = 256 * 1024
+        private const val PROGRESS_NANOS = 100_000_000L
         private const val CHECKPOINT_BYTES = 1024 * 1024
         private const val CHECKPOINT_NANOS = 500_000_000L
         private val PROBE_RANGE = Regex("""bytes 0-0/(\d+)""", RegexOption.IGNORE_CASE)

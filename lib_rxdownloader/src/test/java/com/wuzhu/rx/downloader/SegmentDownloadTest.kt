@@ -63,6 +63,76 @@ class SegmentDownloadTest {
         @Synchronized fun leave() { active-- }
     }
 
+    @Test fun interruptedRangesAndFailedFullFallbackRetainTheCheckpoint() = runBlocking {
+        withTimeout(10000) {
+            for (mode in listOf("fixed", "chunked", "fallback")) {
+                val target = File(directory.root, mode)
+                val url = server.url("/$mode").toString()
+                val files = DownloadFiles(target.path, null)
+                files.temp.parentFile!!.mkdirs()
+                val plan = DownloadSegments.open(files.temp, Representation(url, tag, 9))
+                files.temp.writeText("123")
+                plan.commit(plan.segments.single(), 3) { _, _, _ -> }
+                val checkpoint = DownloadSegments.checkpoint(files.temp)
+                val saved = checkpoint.readBytes()
+                val retry = AtomicBoolean()
+                val fullRequests = AtomicInteger()
+                dispatch { req ->
+                    when (req.getHeader("Range")) {
+                        "bytes=0-0" -> MockResponse().setResponseCode(206).setHeader("Content-Range", "bytes 0-0/9")
+                            .setHeader("ETag", tag).setBody("1")
+                        "bytes=3-8" -> {
+                            val part = MockResponse().setResponseCode(206).setHeader("ETag", tag)
+                                .setHeader("Content-Range", "bytes 3-8/9")
+                            when {
+                                retry.get() -> part.setBody("456789")
+                                mode == "chunked" -> part.setChunkedBody("45", 2)
+                                mode == "fixed" -> part.setBody("45").setHeader("Content-Length", 6)
+                                    .setSocketPolicy(SocketPolicy.DISCONNECT_AT_END)
+                                else -> MockResponse().setResponseCode(416)
+                            }
+                        }
+                        else -> {
+                            fullRequests.incrementAndGet()
+                            MockResponse().setResponseCode(503)
+                        }
+                    }
+                }
+                val task = DownloadTask(url, target.path)
+                task.download()
+                assertTrue(task.getState() is NodeState.Failed)
+                assertEquals(if (mode == "fallback") 1 else 0, fullRequests.get())
+                assertArrayEquals(saved, checkpoint.readBytes())
+                assertFalse(target.exists())
+                retry.set(true)
+                task.download()
+                assertEquals(NodeState.Completed, task.getState())
+                assertEquals("123456789", target.readText())
+            }
+        }
+    }
+
+    @Test fun sequentialProgressCoalescesReadsAndFlushesTheLastBytesEvenOnFailure() = runBlocking {
+        withTimeout(8000) {
+            val payload = ByteArray(3 * 1024 * 1024 + 37)
+            for (truncate in listOf(false, true)) {
+                val response = MockResponse().setBody(Buffer().write(payload))
+                if (truncate) response.setHeader("Content-Length", payload.size + 1)
+                    .setSocketPolicy(SocketPolicy.DISCONNECT_AT_END)
+                server.enqueue(response)
+                val reports = mutableListOf<Long>()
+                val transfer = RangeTransfer(OkHttpClient(), server.url("/full").toString(), emptyMap(),
+                    kotlinx.coroutines.sync.Semaphore(1), File(directory.root, "body"), {}, { count, _, _ -> reports.add(count) })
+                val result = runCatching { transfer.download() }
+                if (truncate) assertTrue(result.exceptionOrNull() is IOException) else result.getOrThrow()
+                assertEquals(0L, reports.first())
+                assertEquals(payload.size.toLong(), reports.last())
+                assertTrue(reports.zipWithNext().all { (a, b) -> b > a })
+                assertTrue("reports: ${reports.size}", reports.size in 2..50)
+            }
+        }
+    }
+
     @Test fun actualRequestsShareRootLimitAndProgressCountsOutOfOrderBytes() = runBlocking {
         withTimeout(15000) {
             val global = Peak()
@@ -222,7 +292,7 @@ class SegmentDownloadTest {
         withTimeout(5000) {
             val url = server.url("/retry-verification").toString()
             val target = File(directory.root, "retry-md5").apply { writeText("previous") }
-            val temp = File(FilePathUtils.getTempFileName(target.path, null))
+            val temp = File(FilePathUtils.getTempFileName(target.path, null)).also { it.parentFile!!.mkdirs() }
             val plan = DownloadSegments.open(temp, Representation(url, tag, 9))
             plan.remember(FileChecksum.Md5("JfnnlDI7RTiF9RgfG2JNCw=="))
             temp.writeText("123456789")
@@ -306,7 +376,7 @@ class SegmentDownloadTest {
     @Test fun restoredRangesVerifySavedCrcEvenWhenNewProbeOmitsHeader() = runBlocking {
         val url = server.url("/restored").toString()
         val target = File(directory.root, "restored").apply { writeText("previous") }
-        val temp = File(FilePathUtils.getTempFileName(target.path, null))
+        val temp = File(FilePathUtils.getTempFileName(target.path, null)).also { it.parentFile!!.mkdirs() }
         val plan = DownloadSegments.open(temp, Representation(url, tag, 9))
         plan.remember(FileChecksum.Crc64(11051210869376104954uL))
         temp.writeText("123456780")
