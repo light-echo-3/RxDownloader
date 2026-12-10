@@ -26,6 +26,7 @@ class DownloadTask internal constructor(
     val md5: String?,
     private val tree: DownloadTree,
     parent: DownloadGroup?,
+    private val files: DownloadFiles = DownloadFiles(localFileName, md5),
 ) : INode {
     constructor(downloadUrl: String, localFileName: String, md5: String? = null) :
         this(downloadUrl, localFileName, md5, DownloadTree(DownloadSegments.MAX_REQUESTS_PER_FILE), null)
@@ -45,7 +46,6 @@ class DownloadTask internal constructor(
     override var parent = parent
         private set
     override val children: List<INode> = emptyList()
-    private val files = DownloadFiles(localFileName, md5)
     private val temp = files.temp
     private val current = MutableStateFlow(NodeSnapshot(NodeState.Idle, 0, null))
     override val snapshot = current.asStateFlow()
@@ -58,8 +58,10 @@ class DownloadTask internal constructor(
     private val destination = files.target
     private var isDestroyed = false
     private val headers = mutableMapOf<String, String>()
-    var client: OkHttpClient? = null
-        get() = field ?: defaultClient
+    @Volatile private var configuredClient: OkHttpClient? = null
+    var client: OkHttpClient?
+        get() = configuredClient ?: defaultClient
+        set(value) { configuredClient = value }
 
     init {
         synchronized(tree) {
@@ -79,16 +81,18 @@ class DownloadTask internal constructor(
         val state = getState()
         if (previous != null && state in activeStates && !previous.isCancelled) return previous
         val requestHeaders = headers.toMap()
-        val httpClient = client!!
-        // 在调用线程按入队顺序申请许可，再把网络和文件操作派发到 IO。
+        val httpClient = configuredClient
         val job = tree.scope.launch(Dispatchers.Unconfined, start = CoroutineStart.LAZY) {
             // 暂停后立即重启时，等上一次关闭文件再打开同一临时文件。
             fileLock.withLock {
                 val run = coroutineContext.job
                 try {
-                    check(files.acquire()) { "目标文件正在使用：$localFileName" }
+                    check(files.reserve()) { "目标文件正在使用：$localFileName" }
                     try {
-                        transfer(run, httpClient, requestHeaders)
+                        withContext(tree.starts) {
+                            files.checkWorkPaths()
+                            transfer(run, httpClient ?: defaultClient, requestHeaders)
+                        }
                     } finally {
                         files.release()
                     }
@@ -194,17 +198,18 @@ class DownloadTask internal constructor(
                 throw error
             }
         }
+        val size = target.length()
         synchronized(tree) {
             run.ensureActive()
             if (cached) currentSegments.value = SegmentProgress.Cached
-            val size = target.length()
             publish(NodeSnapshot(NodeState.Completed, size, size))
         }
     }
 
     private fun publish(value: NodeSnapshot) {
+        val firstQueue = current.value.state == NodeState.Idle && value.state == NodeState.Queued
         current.value = value
-        parent?.refresh()
+        if (firstQueue) parent?.includePendingTask(queued = true) else parent?.refresh()
     }
 
     private fun setState(state: NodeState) {

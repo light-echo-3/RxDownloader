@@ -2,6 +2,7 @@ package com.wuzhu.treedownloader
 
 import androidx.annotation.Keep
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
@@ -13,17 +14,21 @@ import java.io.File
 
 /** 同一棵树共享执行作用域、并发许可和节点更新锁。 */
 internal class DownloadTree(limit: Int) {
+    // Admit starts in order off the caller thread. HTTP requests and file hashing use the shared IO pool.
+    @OptIn(ExperimentalCoroutinesApi::class)
+    val starts = Dispatchers.IO.limitedParallelism(1)
     val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     val permits = Semaphore(limit)
     val destinations = mutableSetOf<File>()
 }
 
 @Keep
-class DownloadGroup private constructor(
+class DownloadGroup internal constructor(
     val key: String,
     private val tree: DownloadTree,
     parent: DownloadGroup?,
     var client: OkHttpClient?,
+    private val members: MutableSet<INode> = linkedSetOf(),
 ) : INode {
     constructor(key: String, limit: Int = 5, client: OkHttpClient? = null) :
         this(key, DownloadTree(limit), null, client)
@@ -31,7 +36,7 @@ class DownloadGroup private constructor(
     @Volatile
     override var parent = parent
         private set
-    private val members = mutableListOf<INode>()
+    private val groupKeys = mutableSetOf<String>()
     override val children: List<INode> get() = synchronized(tree) { members.toList() }
 
     private val current = MutableStateFlow(NodeSnapshot(NodeState.Idle, 0, 0))
@@ -43,7 +48,7 @@ class DownloadGroup private constructor(
 
     fun addGroup(key: String): DownloadGroup = synchronized(tree) {
         check(!destroyed) { "下载组已销毁" }
-        require(members.filterIsInstance<DownloadGroup>().none { it.key == key }) { "子组名称重复：$key" }
+        require(groupKeys.add(key)) { "子组名称重复：$key" }
         DownloadGroup(key, tree, this, client).also {
             it.headers.putAll(headers)
             it.started = started
@@ -51,17 +56,18 @@ class DownloadGroup private constructor(
         }
     }
 
-    fun addTask(downloadUrl: String, localFileName: String, md5: String? = null): DownloadTask =
-        synchronized(tree) {
+    fun addTask(downloadUrl: String, localFileName: String, md5: String? = null): DownloadTask {
+        val files = DownloadFiles(localFileName, md5)
+        return synchronized(tree) {
             check(!destroyed) { "下载组已销毁" }
-            val task = DownloadTask(downloadUrl, localFileName, md5, tree, this)
+            val task = DownloadTask(downloadUrl, localFileName, md5, tree, this, files)
             task.client = client
             task.addHeaders(headers)
             members.add(task)
-            refresh()
-            if (started) task.start()
+            if (started) task.start() else includePendingTask(queued = false)
             task
         }
+    }
 
     fun start(): Unit = synchronized(tree) {
         check(!destroyed) { "下载组已销毁" }
@@ -103,8 +109,24 @@ class DownloadGroup private constructor(
     }
 
     internal fun detach(child: INode) {
+        if (child is DownloadGroup) groupKeys.remove(child.key)
         members.remove(child)
         refresh()
+    }
+
+    /** A new idle/queued file contributes zero bytes and an unknown total at each ancestor. */
+    internal fun includePendingTask(queued: Boolean) {
+        val before = current.value
+        val state = when {
+            before.state == NodeState.Running -> NodeState.Running
+            queued -> NodeState.Queued
+            before.state == NodeState.Completed -> NodeState.Idle
+            else -> before.state
+        }
+        if (containsTasks && before.totalBytes == null && before.state == state) return
+        containsTasks = true
+        current.value = before.copy(state = state, totalBytes = null)
+        parent?.includePendingTask(queued)
     }
 
     /** 调用方持有树锁。空分组没有文件，不参与祖先的状态判定。 */

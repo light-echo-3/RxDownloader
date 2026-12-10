@@ -17,11 +17,12 @@ internal class DownloadFiles(path: String, md5: String?) {
     }
 
     // The destination is the shared key even when two callers supply different MD5 values.
-    fun acquire(): Boolean {
+    fun reserve(): Boolean = synchronized(inUse) { inUse.add(target) }
+
+    fun checkWorkPaths() {
         for (file in listOf(temp, checkpoint, staging)) {
             if (file.canonicalFile != file) throw IOException("下载工作路径不能是符号链接：$file")
         }
-        return synchronized(inUse) { inUse.add(target) }
     }
 
     fun release() = synchronized(inUse) { inUse.remove(target) }

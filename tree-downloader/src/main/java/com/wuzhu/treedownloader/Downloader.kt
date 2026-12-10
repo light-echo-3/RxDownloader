@@ -96,8 +96,9 @@ object Downloader {
     @JvmStatic
     fun deleteTempFile(localFile: String, downloadingMd5: String?): Boolean {
         val files = DownloadFiles(localFile, downloadingMd5)
-        if (!files.acquire()) return false
+        if (!files.reserve()) return false
         return try {
+            files.checkWorkPaths()
             files.deletePartial()
         } finally {
             files.release()

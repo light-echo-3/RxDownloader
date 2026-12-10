@@ -14,6 +14,8 @@ import androidx.lifecycle.repeatOnLifecycle
 import com.wuzhu.treedownloader.DownloadGroup
 import com.wuzhu.treedownloader.Downloader
 import com.wuzhu.treedownloader.NodeState
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.launch
 import okhttp3.HttpUrl
 import org.json.JSONArray
@@ -26,26 +28,31 @@ class MainActivity : AppCompatActivity() {
         super.onCreate(savedInstanceState)
         setContentView(R.layout.activity_main)
 
-        val destination = File(getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS) ?: filesDir, "games/game/test")
-        val entries = assets.open("game-test.json").bufferedReader().use { JSONArray(it.readText()) }
-        val expectedBytes = (0 until entries.length()).sumOf { entries.getJSONObject(it).getLong("size") }
-        val root = Downloader.findOrCreateDownloadGroup("games/game/test", limit = 4)
-        if (root.children.isEmpty()) addFiles(root, entries, destination)
-
         savedInstanceState?.getStringArrayList("expandedNodes")?.let { expandedNodes.addAll(it) }
         val tree = DownloadTreeRows(findViewById<LinearLayout>(R.id.download_tree), expandedNodes)
-        findViewById<TextView>(R.id.download_folder).text = destination.path
         val progress = findViewById<ProgressBar>(R.id.download_progress)
         val status = findViewById<TextView>(R.id.download_status)
         val action = findViewById<Button>(R.id.download_action)
-        action.setOnClickListener {
-            when (root.getState()) {
-                NodeState.Running, NodeState.Queued -> root.stop()
-                else -> root.start()
-            }
-        }
-
+        action.isEnabled = false
         lifecycleScope.launch {
+            val root = Downloader.findOrCreateDownloadGroup("games/game/test", limit = 4)
+            val (destination, entries) = withContext(Dispatchers.IO) {
+                val folder = File(getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS) ?: filesDir, "games/game/test")
+                val manifest = assets.open("game-test.json").bufferedReader().use { JSONArray(it.readText()) }
+                // A recreated Activity can arrive while its predecessor is still building the same tree.
+                synchronized(root) {
+                    if (root.children.isEmpty()) addFiles(root, manifest, folder)
+                }
+                folder to manifest
+            }
+            val expectedBytes = (0 until entries.length()).sumOf { entries.getJSONObject(it).getLong("size") }
+            findViewById<TextView>(R.id.download_folder).text = destination.path
+            action.setOnClickListener {
+                when (root.getState()) {
+                    NodeState.Running, NodeState.Queued -> root.stop()
+                    else -> root.start()
+                }
+            }
             repeatOnLifecycle(Lifecycle.State.STARTED) {
                 launch { tree.show(root) }
                 root.snapshot.collect { value ->
