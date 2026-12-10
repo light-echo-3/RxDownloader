@@ -12,6 +12,6 @@ dependencyResolutionManagement {
         mavenCentral()
     }
 }
-rootProject.name = "RxDownloader"
+rootProject.name = "TreeDownloader"
 include ':app'
-include ':lib_rxdownloader'
+include ':tree-downloader'

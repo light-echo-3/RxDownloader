@@ -4,11 +4,11 @@ plugins {
 }
 
 android {
-    namespace = 'com.wuzhu.rxdownloader.demo'
+    namespace = 'com.wuzhu.treedownloader.demo'
     compileSdk 33
 
     defaultConfig {
-        applicationId "com.wuzhu.rxdownloader.demo"
+        applicationId "com.wuzhu.treedownloader.demo"
         minSdk 16
         targetSdk 33
         versionCode 1
@@ -40,7 +40,7 @@ kotlin {
 dependencies {
 
 
-    implementation project(':lib_rxdownloader')
+    implementation project(':tree-downloader')
 
     implementation 'androidx.core:core-ktx:1.7.0'
     implementation 'androidx.appcompat:appcompat:1.6.1'
