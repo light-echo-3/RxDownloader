@@ -56,4 +56,4 @@ lifecycleScope.launch {
 }
 ```
 
-`download()` 挂起等待任务结束。也可用 `task.start(lifecycleScope)` 取得 `Job`，通过 `job.cancel()` 或 `task.stop()` 暂停下载。
+`download()` 挂起等待任务结束。下载 Job 由任务持有。多个协程可同时调用 `download()` 或订阅 `snapshot`；取消等待或订阅只影响该调用方。用 `task.stop()` 显式暂停，重复暂停无副作用。`task.start()` 对排队中、运行中或目标文件仍存在的已完成任务返回同一个 Job；暂停、失败或目标文件已删除时可重新启动。

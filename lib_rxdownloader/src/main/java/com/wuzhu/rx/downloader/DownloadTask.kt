@@ -4,12 +4,11 @@ import androidx.annotation.Keep
 import com.wuzhu.rx.downloader.exceptions.DownloadException
 import com.wuzhu.rx.downloader.utils.MD5Utils
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.cancel
-import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.job
 import kotlinx.coroutines.launch
@@ -37,7 +36,7 @@ class DownloadTask internal constructor(
     }
 
     companion object {
-        private val pendingStates = setOf(NodeState.Idle, NodeState.Queued, NodeState.Running)
+        private val activeStates = setOf(NodeState.Queued, NodeState.Running)
         private val defaultClient by lazy {
             OkHttpClient.Builder().connectTimeout(15, TimeUnit.SECONDS).build()
         }
@@ -55,7 +54,7 @@ class DownloadTask internal constructor(
     val segmentProgress = currentSegments.asStateFlow()
 
     private val fileLock = Mutex()
-    private var active: Job? = null
+    private var lastRun: Job? = null
     private var pendingRuns = 0
     private val destination = files.target
     private var isDestroyed = false
@@ -74,18 +73,19 @@ class DownloadTask internal constructor(
 
     fun isTempFileExists() = temp.exists()
 
-    /** 同一任务运行期间重复调用会返回同一个 Job。下载错误通过 snapshot 报告。 */
-    @JvmOverloads
-    fun start(scope: CoroutineScope = tree.scope): Job = synchronized(tree) {
+    /** 返回任务持有的 Job。正在执行或目标文件仍存在且已完成时，复用上一次 Job。 */
+    fun start(): Job = synchronized(tree) {
         check(!isDestroyed) { "任务已销毁" }
-        val previous = active
-        if (previous != null && !previous.isCompleted && !previous.isCancelled && getState() in pendingStates) {
-            return previous
+        val previous = lastRun
+        val state = getState()
+        if (previous != null) {
+            if (state in activeStates && !previous.isCancelled) return previous
+            if (state == NodeState.Completed && destination.isFile) return previous
         }
         val requestHeaders = headers.toMap()
         val httpClient = client!!
         // 在调用线程按入队顺序申请许可，再把网络和文件操作派发到 IO。
-        val job = scope.launch(Dispatchers.Unconfined, start = CoroutineStart.LAZY) {
+        val job = tree.scope.launch(Dispatchers.Unconfined, start = CoroutineStart.LAZY) {
             // 暂停后立即重启时，等上一次关闭文件再打开同一临时文件。
             fileLock.withLock {
                 val run = coroutineContext.job
@@ -106,34 +106,37 @@ class DownloadTask internal constructor(
                 }
             }
         }
-        active = job
+        lastRun = job
         pendingRuns++
         job.invokeOnCompletion { cause ->
             synchronized(tree) {
                 pendingRuns--
                 if (isDestroyed && pendingRuns == 0) tree.destinations.remove(destination)
-                if (active === job) {
-                    active = null
-                    if (cause is CancellationException && getState() != NodeState.Completed && getState() !is NodeState.Failed) {
-                        setState(NodeState.Paused)
-                    }
+                if (lastRun === job && cause is CancellationException && getState() in activeStates) {
+                    setState(NodeState.Paused)
                 }
             }
         }
         if (!job.isCancelled) {
             currentSegments.value = SegmentProgress.Pending
-            setState(NodeState.Queued)
+            if (state == NodeState.Completed) publish(NodeSnapshot(NodeState.Queued, 0, null))
+            else setState(NodeState.Queued)
         }
         job.start()
         job
     }
 
-    /** 在调用方的作用域中等待下载，结束状态可从 snapshot.value 读取。 */
-    suspend fun download() = coroutineScope { start(this).join() }
+    /** 启动或加入同一次下载。取消等待者只结束等待，暂停传输使用 stop()。 */
+    suspend fun download() {
+        currentCoroutineContext().ensureActive()
+        start().join()
+    }
 
-    fun stop() = synchronized(tree) {
-        active?.cancel()
-        if (getState() in pendingStates) setState(NodeState.Paused)
+    fun stop(): Unit = synchronized(tree) {
+        if (getState() !in activeStates) return
+        val running = lastRun
+        setState(NodeState.Paused)
+        running?.cancel()
     }
 
     fun destroy() = synchronized(tree) {

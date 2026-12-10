@@ -15,6 +15,7 @@ import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
 import java.io.File
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 
@@ -202,19 +203,96 @@ class CoroutineDownloadTest {
         }
     }
 
-    @Test fun cancellingCallerInterruptsBlockedHttpRequest() = runBlocking {
-        withTimeout(5000) {
+    @Test fun cancellingFirstWaiterAndObserverLeavesSharedDownloadRunning() = runBlocking {
+        withTimeout(8000) {
             val entered = CompletableDeferred<Unit>()
+            val release = CountDownLatch(1)
             respond {
                 entered.complete(Unit)
-                MockResponse().setSocketPolicy(SocketPolicy.NO_RESPONSE)
+                release.await(5, TimeUnit.SECONDS)
+                MockResponse().setBody("shared")
             }
-            val task = DownloadTask(url("blocked"), file("blocked").path)
-            val caller = launch { task.download() }
+            val task = group.addTask(url("shared"), file("shared").path)
+            try {
+                val first = launch { task.download() }
+                entered.await()
+                val second = launch(start = CoroutineStart.UNDISPATCHED) { task.download() }
+                val observer = launch(start = CoroutineStart.UNDISPATCHED) {
+                    task.snapshot.first { it.state == NodeState.Completed }
+                }
+                val otherObserver = async(start = CoroutineStart.UNDISPATCHED) {
+                    task.snapshot.first { it.state == NodeState.Completed }
+                }
+                first.cancelAndJoin()
+                observer.cancelAndJoin()
+                assertEquals(NodeState.Running, task.getState())
+                assertTrue(second.isActive)
+                release.countDown()
+                second.join()
+                assertEquals(6L, otherObserver.await().downloadedBytes)
+                assertEquals("shared", file("shared").readText())
+                assertEquals(1, server.requestCount)
+            } finally {
+                release.countDown()
+            }
+        }
+    }
+
+    @Test fun concurrentStartsAndStopsAreIdempotentForQueuedAndRunningTasks() = runBlocking {
+        withTimeout(8000) {
+            val entered = CompletableDeferred<Unit>()
+            respond { request ->
+                if (request.path == "/first" && !entered.isCompleted) {
+                    entered.complete(Unit)
+                    MockResponse().setSocketPolicy(SocketPolicy.NO_RESPONSE)
+                } else MockResponse().setBody("ok")
+            }
+            val branch = group.addGroup("branch")
+            val first = branch.addTask(url("first"), file("first").path)
+            val queued = group.addTask(url("second"), file("second").path)
+            first.stop()
+            assertEquals(NodeState.Idle, first.getState())
+
+            val gate = CompletableDeferred<Unit>()
+            val starts = List(16) { async(Dispatchers.Default) { gate.await(); first.start() } }
+            gate.complete(Unit)
+            val jobs = starts.awaitAll()
+            assertTrue(jobs.all { it === jobs.first() })
             entered.await()
-            caller.cancelAndJoin()
-            assertEquals(NodeState.Paused, task.getState())
-            assertFalse(file("blocked").exists())
+            group.start()
+            assertEquals(NodeState.Queued, queued.getState())
+            val pausedRun = queued.start()
+            queued.stop()
+            pausedRun.join()
+            assertEquals(NodeState.Running, group.getState())
+            group.start()
+            assertEquals(NodeState.Queued, queued.getState())
+            val queuedJob = queued.start()
+            assertNotSame(pausedRun, queuedJob)
+
+            val stopGate = CompletableDeferred<Unit>()
+            val stops = List(16) { launch(Dispatchers.Default) { stopGate.await(); group.stop() } }
+            stopGate.complete(Unit)
+            stops.joinAll()
+            jobs.first().join()
+            queuedJob.join()
+            assertEquals(1, server.requestCount)
+            assertEquals(NodeState.Paused, first.getState())
+            assertEquals(NodeState.Paused, queued.getState())
+
+            group.start()
+            group.snapshot.first { it.state == NodeState.Completed }
+            val finished = first.start()
+            assertSame(finished, first.start())
+            group.stop()
+            assertEquals(NodeState.Completed, first.getState())
+            assertEquals(3, server.requestCount)
+            assertTrue(file("first").delete())
+            val newRun = first.start()
+            assertNotSame(finished, newRun)
+            newRun.join()
+            assertEquals("ok", file("first").readText())
+            assertEquals(4, server.requestCount)
         }
     }
 

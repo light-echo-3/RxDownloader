@@ -69,9 +69,7 @@ class DownloadGroup private constructor(
         for (child in members) {
             when (child) {
                 is DownloadGroup -> child.start()
-                is DownloadTask -> if (child.getState() != NodeState.Completed || !File(child.localFileName).isFile) {
-                    child.start()
-                }
+                is DownloadTask -> child.start()
             }
         }
     }
