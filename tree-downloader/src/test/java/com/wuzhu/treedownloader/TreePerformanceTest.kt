@@ -14,7 +14,7 @@ class TreePerformanceTest {
     @get:Rule val folder = TemporaryFolder()
 
     @Test fun startReservesImmediatelyButChecksWorkPathsOnTheWorker() = runBlocking {
-        val tree = DownloadTree(1)
+        val tree = DownloadTree(DownloadConfig(maxConcurrentRequests = 1))
         val target = folder.newFile().apply { writeText("ab") }
         val files = DownloadFiles(target.path, null)
         val task = DownloadTask("https://example.invalid/file", target.path,
@@ -60,7 +60,7 @@ class TreePerformanceTest {
                 }
             }
         }
-        val root = DownloadGroup("root", DownloadTree(1), null, null, members)
+        val root = DownloadGroup("root", DownloadTree(DownloadConfig(maxConcurrentRequests = 1)), null, null, members)
         try {
             repeat(1024) { i ->
                 root.addTask("http://example.invalid", File(folder.root, "flat-$i").path)

@@ -28,8 +28,9 @@ class DownloadTask internal constructor(
     parent: DownloadGroup?,
     private val files: DownloadFiles = DownloadFiles(localFileName, md5),
 ) : INode {
-    constructor(downloadUrl: String, localFileName: String, md5: String? = null) :
-        this(downloadUrl, localFileName, md5, DownloadTree(DownloadSegments.MAX_REQUESTS_PER_FILE), null)
+    @JvmOverloads
+    constructor(downloadUrl: String, localFileName: String, md5: String? = null, config: DownloadConfig = DownloadConfig()) :
+        this(downloadUrl, localFileName, md5, DownloadTree(config), null)
 
     init {
         require(downloadUrl.isNotBlank() && localFileName.isNotBlank())
@@ -156,7 +157,7 @@ class DownloadTask internal constructor(
         }
         if (!cached) {
             val transfer = RangeTransfer(
-                httpClient, downloadUrl, requestHeaders, tree.permits, temp,
+                httpClient, downloadUrl, requestHeaders, tree.permits, temp, config = tree.config,
                 onRunning = {
                     synchronized(tree) {
                         run.ensureActive()

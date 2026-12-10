@@ -21,23 +21,22 @@ object Downloader {
         this.client = client
     }
 
-    /**
-     * 最大并发下载数量
-     *
-     * @param limit
-     * @return
-     */
+    /** 创建共享分块参数和 HTTP 并发上限的根组。 */
     @JvmOverloads
     @JvmStatic
     @Synchronized
-    fun createDownloadGroup(key: String, limit: Int = 5): DownloadGroup {
+    fun createDownloadGroup(key: String, config: DownloadConfig = DownloadConfig()): DownloadGroup {
         if (downloadGroups.containsKey(key)) {
             throw DownloadException("key重复：：以key=$key 创建的任务已经存在")
         }
-        val downloadGroup = DownloadGroup(key, limit, client)
+        val downloadGroup = DownloadGroup(key, config, client)
         downloadGroups[key] = downloadGroup
         return downloadGroup
     }
+
+    @JvmStatic
+    fun createDownloadGroup(key: String, limit: Int): DownloadGroup =
+        createDownloadGroup(key, DownloadConfig(maxConcurrentRequests = limit))
 
     @JvmStatic
     fun findDownloadGroup(key: String): DownloadGroup? {
@@ -47,9 +46,13 @@ object Downloader {
     @JvmOverloads
     @JvmStatic
     @Synchronized
-    fun findOrCreateDownloadGroup(key: String, limit: Int = 5): DownloadGroup {
-        return downloadGroups[key] ?: createDownloadGroup(key, limit)
+    fun findOrCreateDownloadGroup(key: String, config: DownloadConfig = DownloadConfig()): DownloadGroup {
+        return downloadGroups[key] ?: createDownloadGroup(key, config)
     }
+
+    @JvmStatic
+    fun findOrCreateDownloadGroup(key: String, limit: Int): DownloadGroup =
+        findOrCreateDownloadGroup(key, DownloadConfig(maxConcurrentRequests = limit))
 
     @Suppress("unused")
     @JvmStatic
@@ -64,11 +67,15 @@ object Downloader {
     @JvmOverloads
     @JvmStatic
     @Synchronized
-    fun startDownloadGroup(key: String, limit: Int = 5): DownloadGroup {
-        val downloadGroup = findOrCreateDownloadGroup(key, limit)
+    fun startDownloadGroup(key: String, config: DownloadConfig = DownloadConfig()): DownloadGroup {
+        val downloadGroup = findOrCreateDownloadGroup(key, config)
         downloadGroup.start()
         return downloadGroup
     }
+
+    @JvmStatic
+    fun startDownloadGroup(key: String, limit: Int): DownloadGroup =
+        startDownloadGroup(key, DownloadConfig(maxConcurrentRequests = limit))
 
     @JvmStatic
     @Synchronized

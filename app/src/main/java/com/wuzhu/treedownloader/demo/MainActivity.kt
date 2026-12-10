@@ -35,7 +35,7 @@ class MainActivity : AppCompatActivity() {
         val action = findViewById<Button>(R.id.download_action)
         action.isEnabled = false
         lifecycleScope.launch {
-            val root = Downloader.findOrCreateDownloadGroup("games/game/test", limit = 4)
+            val root = Downloader.findOrCreateDownloadGroup("games/game/test")
             val (destination, entries) = withContext(Dispatchers.IO) {
                 val folder = File(getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS) ?: filesDir, "games/game/test")
                 val manifest = assets.open("game-test.json").bufferedReader().use { JSONArray(it.readText()) }

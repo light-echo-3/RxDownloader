@@ -67,8 +67,8 @@ internal class DownloadSegments private constructor(
 
     companion object {
         private const val MAGIC = 0x52585332
-        const val MAX_REQUESTS_PER_FILE = 3
-        private const val SEGMENT_BYTES = 256L * 1024
+        // Each entry costs 24 bytes on disk. Bound the plan for extremely small requested ranges.
+        private const val MAX_PLAN_ENTRIES = 65536
 
         fun checkpoint(temp: File) = File(temp.path + ".ranges")
 
@@ -77,7 +77,7 @@ internal class DownloadSegments private constructor(
             if (file.exists() && !file.delete()) throw IOException("无法移除旧区间断点")
         }
 
-        fun open(temp: File, version: Representation): DownloadSegments {
+        fun open(temp: File, version: Representation, segmentSizeBytes: Long = DownloadConfig().segmentSizeBytes): DownloadSegments {
             val file = checkpoint(temp)
             val saved = file.openIfPresent()?.use { stream ->
                 // File.length() also returns zero on a stat error. Confirm an ambiguous zero
@@ -102,7 +102,7 @@ internal class DownloadSegments private constructor(
                 it.setLength(0)
                 it.fd.sync()
             }
-            val count = minOf((version.size - 1) / SEGMENT_BYTES + 1, MAX_REQUESTS_PER_FILE.toLong()).toInt()
+            val count = minOf((version.size - 1) / segmentSizeBytes + 1, MAX_PLAN_ENTRIES.toLong()).toInt()
             var start = 0L
             val segments = List(count) { index ->
                 val length = version.size / count + if (index < version.size % count) 1 else 0
@@ -115,7 +115,7 @@ internal class DownloadSegments private constructor(
             if (input.readInt() != MAGIC || input.readUTF() != version.url ||
                 input.readUTF() != version.etag || input.readLong() != version.size) return null
             val count = input.readInt()
-            if (count !in 1..MAX_REQUESTS_PER_FILE) return null
+            if (count !in 1..MAX_PLAN_ENTRIES || count > version.size) return null
             if (length > version.size) return null
             var expected = 0L
             val ranges = List(count) {

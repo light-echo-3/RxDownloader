@@ -32,7 +32,8 @@ class SegmentDownloadTest {
     private val block = 256 * 1024
     private val bytes = ByteArray(3 * block) { ((it * 17 + it / block) % 251).toByte() }
     private val tag = "\"v1\""
-    private val group = DownloadGroup("root", limit = 4)
+    private val config = DownloadConfig(segmentSizeBytes = block.toLong(), maxConcurrentRequests = 4)
+    private val group = DownloadGroup("root", config)
 
     @After fun close() {
         group.destroy()
@@ -206,7 +207,7 @@ class SegmentDownloadTest {
             }
             val url = server.url("/restart").toString()
             val target = File(directory.root, "restart")
-            val first = DownloadTask(url, target.path)
+            val first = DownloadTask(url, target.path, config = config)
             val job = first.start()
             first.snapshot.first { it.downloadedBytes in (block * 2 + 65536L) until bytes.size.toLong() }
             first.stop()
@@ -348,7 +349,7 @@ class SegmentDownloadTest {
         }
         val target = File(directory.root, "range-md5")
         val md5 = okio.ByteString.of(*bytes).md5().hex()
-        val task = DownloadTask(server.url("/range").toString(), target.path, md5)
+        val task = DownloadTask(server.url("/range").toString(), target.path, md5, config)
         withTimeout(8000) { task.download() }
         assertEquals(NodeState.Completed, task.getState())
         assertArrayEquals(bytes, target.readBytes())
@@ -408,7 +409,7 @@ class SegmentDownloadTest {
                     }
                 }
                 val target = File(directory.root, "range-crc").apply { writeText("previous") }
-                val task = DownloadTask(server.url("/ranges").toString(), target.path)
+                val task = DownloadTask(server.url("/ranges").toString(), target.path, config = config)
                 task.download()
                 if (probeCrc == "0" || segmentCrc == "0") {
                     assertTrue(task.getState() is NodeState.Failed)

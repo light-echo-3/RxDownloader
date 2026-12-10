@@ -46,6 +46,7 @@ internal class RangeTransfer(
     private val temp: File,
     private val onRunning: () -> Unit,
     private val progress: (Long, Long?, SegmentProgress) -> Unit,
+    private val config: DownloadConfig = DownloadConfig(),
 ) {
     private val base = Request.Builder().url(url).apply {
         headers.forEach { (name, value) -> header(name, value) }
@@ -143,12 +144,19 @@ internal class RangeTransfer(
     private suspend fun downloadRanges(probe: Probe.Version): RemoteFile {
         val version = probe.value
         val plan = withContext(Dispatchers.IO) {
-            DownloadSegments.open(temp, version).also { it.remember(probe.checksum) }
+            DownloadSegments.open(temp, version, config.segmentSizeBytes).also { it.remember(probe.checksum) }
         }
         progress(plan.downloaded, version.size, plan.snapshot())
         coroutineScope {
-            for (segment in plan.segments) {
-                if (segment.nextOffset < segment.endExclusive) launch { downloadSegment(plan, segment) }
+            val pending = plan.segments.filter { it.nextOffset < it.endExclusive }
+            val work = pending.iterator()
+            repeat(minOf(pending.size, config.maxConcurrentRequests)) {
+                launch {
+                    while (true) {
+                        val segment = synchronized(work) { if (work.hasNext()) work.next() else null } ?: break
+                        downloadSegment(plan, segment)
+                    }
+                }
             }
         }
         if (plan.downloaded != version.size || temp.inputStream().use { it.channel.size() } != version.size) {

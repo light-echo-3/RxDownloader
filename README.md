@@ -11,7 +11,8 @@
 ## 下载树
 
 ```kotlin
-val root = Downloader.findOrCreateDownloadGroup("assets", limit = 3)
+val config = DownloadConfig(segmentSizeBytes = 8L * 1024 * 1024, maxConcurrentRequests = 4)
+val root = Downloader.findOrCreateDownloadGroup("assets", config)
 val images = root.addGroup("images")
 val icons = images.addGroup("icons")
 val task = icons.addTask(url, File(filesDir, "icon.png").path)
@@ -34,7 +35,9 @@ root.start()
 
 ## 分块与续传
 
-每个任务始终对应一个文件。任务用 `Range: bytes=0-0` 探测资源；支持字节范围、已知总长度且带强 ETag 时，按文件大小切为最多 3 个区间。每次分块请求携带 `If-Range`，探测、分块和顺序请求都占用根组的并发许可。
+每个任务始终对应一个文件。任务用 `Range: bytes=0-0` 探测资源；支持字节范围、已知总长度且带强 ETag 时，根据目标块大小向上取整得到块数，再把文件均分为连续区间。每次分块请求携带 `If-Range`，探测、分块和顺序请求都占用根组的并发许可。
+
+根组及其后代共享创建时的 `DownloadConfig`。独立任务可通过 `DownloadTask(url, path, config = config)` 配置。省略配置使用库默认值。恢复已有断点时沿用已保存的区间，新并发限制立即生效。极端参数下，单个断点最多保存 65,536 个区间，超过时自动增大实际块长。
 
 临时文件和断点存放在目标文件所在目录的 `.treedownloader/` 保留目录；业务文件不能放入该目录。同一目标文件共用一个 `.ranges` 记录。下载时它保存已落盘的区间，整文件校验并成功发布后，原子替换为完成记录，保存最终 URL、强 ETag（如有）、文件大小和整文件摘要。请求头由调用方每次提供。旧格式断点会在下次下载时重建。
 

@@ -13,12 +13,12 @@ import okhttp3.OkHttpClient
 import java.io.File
 
 /** 同一棵树共享执行作用域、并发许可和节点更新锁。 */
-internal class DownloadTree(limit: Int) {
+internal class DownloadTree(val config: DownloadConfig) {
     // Admit starts in order off the caller thread. HTTP requests and file hashing use the shared IO pool.
     @OptIn(ExperimentalCoroutinesApi::class)
     val starts = Dispatchers.IO.limitedParallelism(1)
     val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-    val permits = Semaphore(limit)
+    val permits = Semaphore(config.maxConcurrentRequests)
     val destinations = mutableSetOf<File>()
 }
 
@@ -30,8 +30,11 @@ class DownloadGroup internal constructor(
     var client: OkHttpClient?,
     private val members: MutableSet<INode> = linkedSetOf(),
 ) : INode {
-    constructor(key: String, limit: Int = 5, client: OkHttpClient? = null) :
-        this(key, DownloadTree(limit), null, client)
+    constructor(key: String, config: DownloadConfig = DownloadConfig(), client: OkHttpClient? = null) :
+        this(key, DownloadTree(config), null, client)
+
+    constructor(key: String, limit: Int, client: OkHttpClient? = null) :
+        this(key, DownloadConfig(maxConcurrentRequests = limit), client)
 
     @Volatile
     override var parent = parent
