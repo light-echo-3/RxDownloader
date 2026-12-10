@@ -2,7 +2,7 @@ package com.wuzhu.rx.downloader
 
 import androidx.annotation.Keep
 import com.wuzhu.rx.downloader.exceptions.DownloadException
-import com.wuzhu.rx.downloader.utils.FilePathUtils
+import com.wuzhu.rx.downloader.utils.MD5Utils
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
@@ -19,7 +19,6 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import okhttp3.OkHttpClient
-import java.io.File
 import java.util.concurrent.TimeUnit
 
 @Keep
@@ -48,7 +47,8 @@ class DownloadTask internal constructor(
     override var parent = parent
         private set
     override val children: List<INode> = emptyList()
-    private val temp = File(FilePathUtils.getTempFileName(localFileName, md5))
+    private val files = DownloadFiles(localFileName, md5)
+    private val temp = files.temp
     private val current = MutableStateFlow(NodeSnapshot(NodeState.Idle, 0, null))
     override val snapshot = current.asStateFlow()
     private val currentSegments = MutableStateFlow<SegmentProgress>(SegmentProgress.Pending)
@@ -57,10 +57,9 @@ class DownloadTask internal constructor(
     private val fileLock = Mutex()
     private var active: Job? = null
     private var pendingRuns = 0
-    private val destination = File(localFileName).canonicalFile
+    private val destination = files.target
     private var isDestroyed = false
     private val headers = mutableMapOf<String, String>()
-    private val business = DownloadTaskBusiness()
     var client: OkHttpClient? = null
         get() = field ?: defaultClient
 
@@ -91,7 +90,12 @@ class DownloadTask internal constructor(
             fileLock.withLock {
                 val run = coroutineContext.job
                 try {
-                    transfer(run, httpClient, requestHeaders)
+                    check(files.acquire()) { "目标文件正在使用：$localFileName" }
+                    try {
+                        transfer(run, httpClient, requestHeaders)
+                    } finally {
+                        files.release()
+                    }
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: Exception) {
@@ -143,13 +147,14 @@ class DownloadTask internal constructor(
     }
 
     private suspend fun transfer(run: Job, httpClient: OkHttpClient, requestHeaders: Map<String, String>) {
-        val target = File(localFileName)
-        if (business.checkFileNameTooLong(target.path)) throw DownloadException("本地路径超过 200 个字符")
-        val cached = md5 != null && withContext(Dispatchers.IO) { business.checkExistedLocalFile(target.path, md5) }
+        val target = files.target
+        if (localFileName.length > 200) throw DownloadException("本地路径超过 200 个字符")
+        val cached = !md5.isNullOrBlank() && withContext(Dispatchers.IO) {
+            target.isFile && md5.equals(MD5Utils.calculateMD5(target, run), ignoreCase = true)
+        }
         if (!cached) {
             val transfer = RangeTransfer(
                 httpClient, downloadUrl, requestHeaders, tree.permits, temp,
-                hasExpectedMd5 = !md5.isNullOrBlank(),
                 onRunning = {
                     synchronized(tree) {
                         run.ensureActive()
@@ -168,19 +173,12 @@ class DownloadTask internal constructor(
                 },
             )
             try {
-                val checksums = transfer.download()
+                val checksum = transfer.download()
                 withContext(Dispatchers.IO) {
-                    if (!md5.isNullOrBlank() || checksums.contentMd5 != null) {
-                        if (!business.checkMd5AfterDownloadComplete(temp, md5, checksums.contentMd5)) {
-                            throw ChecksumMismatch("下载文件 MD5 校验失败")
-                        }
-                    } else {
-                        checksums.crc64?.let { OssCrc64.verify(temp, it, run) }
-                    }
+                    FileChecksum.verify(temp, md5, checksum, run)
                 }
             } catch (error: ChecksumMismatch) {
-                DownloadSegments.discard(temp)
-                temp.delete()
+                files.deletePartial()
                 synchronized(tree) {
                     run.ensureActive()
                     currentSegments.value = SegmentProgress.Pending

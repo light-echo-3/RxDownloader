@@ -88,6 +88,7 @@ class DownloadGroup private constructor(
 
     fun destroy(): Unit = synchronized(tree) {
         if (destroyed) return
+        if (parent == null) Downloader.unregister(this)
         destroyed = true
         started = false
         for (child in members.toList()) {

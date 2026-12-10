@@ -3,11 +3,8 @@ package com.wuzhu.rx.downloader
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.ensureActive
 import java.io.File
-import java.io.IOException
 import java.util.Locale
 import java.util.logging.Logger
-
-internal class ChecksumMismatch(message: String) : IOException(message)
 
 internal object OssCrc64 {
     const val HEADER = "x-oss-hash-crc64ecma"
@@ -21,14 +18,6 @@ internal object OssCrc64 {
         value
     }
     private val logger = Logger.getLogger("RxDownloader")
-
-    fun parse(header: String?): ULong? {
-        if (header == null) return null
-        if (header.isNotEmpty() && header.all { it in '0'..'9' }) {
-            header.toULongOrNull()?.let { return it }
-        }
-        throw ChecksumMismatch("无效的 $HEADER")
-    }
 
     fun verify(file: File, expected: ULong, job: Job) {
         val buffer = ByteArray(64 * 1024)

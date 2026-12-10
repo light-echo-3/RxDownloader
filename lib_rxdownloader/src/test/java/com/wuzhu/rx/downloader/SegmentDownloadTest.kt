@@ -192,6 +192,65 @@ class SegmentDownloadTest {
         }
     }
 
+    @Test fun wholeBody206UsesMd5WhilePartialProbeMd5IsIgnored() = runBlocking {
+        val valid = "JfnnlDI7RTiF9RgfG2JNCw=="
+        val wrong = "AAAAAAAAAAAAAAAAAAAAAA=="
+        withTimeout(5000) {
+            for (correct in listOf(false, true)) {
+                server.enqueue(MockResponse().setResponseCode(206).setHeader("ETag", tag)
+                    .setHeader("Content-Range", "bytes 0-0/9").setHeader("Content-MD5", wrong)
+                    .setHeader(OssCrc64.HEADER, "invalid").setBody("1"))
+                server.enqueue(MockResponse().setResponseCode(206).setHeader("ETag", tag)
+                    .setHeader("Content-Range", "bytes 0-8/9").setHeader("Content-MD5", if (correct) valid else wrong)
+                    .setHeader(OssCrc64.HEADER, "11051210869376104954").setBody("123456789"))
+                val target = File(directory.root, "full-range").apply { writeText("previous") }
+                val task = DownloadTask(server.url("/range").toString(), target.path)
+                task.download()
+                if (correct) {
+                    assertEquals(NodeState.Completed, task.getState())
+                    assertEquals("123456789", target.readText())
+                } else {
+                    val failure = task.getState() as NodeState.Failed
+                    assertTrue(failure.cause.message!!.contains("MD5"))
+                    assertEquals("previous", target.readText())
+                }
+            }
+        }
+    }
+
+    @Test fun md5ReadFailureKeepsRangesForRetry() = runBlocking {
+        withTimeout(5000) {
+            val url = server.url("/retry-verification").toString()
+            val target = File(directory.root, "retry-md5").apply { writeText("previous") }
+            val temp = File(FilePathUtils.getTempFileName(target.path, null))
+            val plan = DownloadSegments.open(temp, Representation(url, tag, 9))
+            plan.remember(FileChecksum.Md5("JfnnlDI7RTiF9RgfG2JNCw=="))
+            temp.writeText("123456789")
+            plan.commit(plan.segments.single(), 9) { _, _, _ -> }
+            val task = DownloadTask(url, target.path)
+            dispatch {
+                MockResponse().setResponseCode(206).setHeader("ETag", tag)
+                    .setHeader("Content-Range", "bytes 0-0/9").setBody("1")
+            }
+            try {
+                temp.setReadable(false, false)
+                org.junit.Assume.assumeFalse("requires file read permissions to be enforced", temp.canRead())
+                task.download()
+                val cause = (task.getState() as NodeState.Failed).cause
+                assertTrue(cause is IOException && cause !is ChecksumMismatch)
+                assertTrue(temp.exists())
+                assertTrue(DownloadSegments.checkpoint(temp).isFile)
+                assertEquals("previous", target.readText())
+            } finally {
+                temp.setReadable(true)
+            }
+            task.download()
+            assertEquals(NodeState.Completed, task.getState())
+            assertEquals("123456789", target.readText())
+            assertEquals(2, server.requestCount) // Only the two version probes.
+        }
+    }
+
     @Test fun completeResponseUsesContentMd5EvenWithInvalidCrc64() = runBlocking {
         val target = File(directory.root, "full-md5")
         val validMd5 = "JfnnlDI7RTiF9RgfG2JNCw==" // MD5 of "123456789", Base64.
@@ -249,7 +308,7 @@ class SegmentDownloadTest {
         val target = File(directory.root, "restored").apply { writeText("previous") }
         val temp = File(FilePathUtils.getTempFileName(target.path, null))
         val plan = DownloadSegments.open(temp, Representation(url, tag, 9))
-        plan.rememberCrc64(11051210869376104954uL)
+        plan.remember(FileChecksum.Crc64(11051210869376104954uL))
         temp.writeText("123456780")
         plan.commit(plan.segments.single(), 9) { _, _, _ -> }
         server.enqueue(MockResponse().setResponseCode(206).setHeader("ETag", tag)

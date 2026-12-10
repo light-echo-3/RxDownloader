@@ -17,14 +17,14 @@ internal class DownloadSegments private constructor(
     val version: Representation,
     val segments: List<DownloadSegment>,
 ) {
-    var crc64: ULong? = null
+    var checksum: FileChecksum? = null
         private set
 
     @Synchronized
-    fun rememberCrc64(value: ULong?) {
-        if (value == null || crc64 == value) return
-        if (crc64 != null) throw ChecksumMismatch("同一版本的分块响应包含不同的 CRC64")
-        crc64 = value
+    fun remember(value: FileChecksum?) {
+        val merged = FileChecksum.merge(checksum, value)
+        if (merged == checksum) return
+        checksum = merged
         save()
     }
 
@@ -62,9 +62,18 @@ internal class DownloadSegments private constructor(
                 out.writeLong(segment.endExclusive)
                 out.writeLong(segment.nextOffset)
             }
-            crc64?.let {
-                out.writeByte(1)
-                out.writeLong(it.toLong())
+            when (val digest = checksum) {
+                null -> Unit
+                is FileChecksum.Md5 -> {
+                    out.writeByte(2)
+                    out.writeUTF(digest.base64)
+                }
+                is FileChecksum.Crc64 -> if (digest.value == null) {
+                    out.writeByte(3)
+                } else {
+                    out.writeByte(1)
+                    out.writeLong(digest.value.toLong())
+                }
             }
             out.flush()
             file.fd.sync()
@@ -128,7 +137,9 @@ internal class DownloadSegments private constructor(
             val plan = DownloadSegments(file, version, ranges)
             when (input.read()) {
                 -1 -> return plan // Existing checkpoints may contain just the ranges.
-                1 -> plan.crc64 = input.readLong().toULong()
+                1 -> plan.checksum = FileChecksum.Crc64(input.readLong().toULong())
+                2 -> plan.checksum = FileChecksum.Md5(input.readUTF())
+                3 -> plan.checksum = FileChecksum.Crc64(null)
                 else -> return null
             }
             return plan.takeIf { input.read() == -1 }

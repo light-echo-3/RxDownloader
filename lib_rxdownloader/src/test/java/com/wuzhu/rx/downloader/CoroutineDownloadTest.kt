@@ -36,6 +36,64 @@ class CoroutineDownloadTest {
         })
     }
 
+    @Test fun independentTreesTasksAndCleanupShareActiveFileOwnership() = runBlocking {
+        withTimeout(5000) {
+            val entered = CompletableDeferred<Unit>()
+            respond { request ->
+                if (request.path == "/owner") {
+                    entered.complete(Unit)
+                    MockResponse().setSocketPolicy(SocketPolicy.NO_RESPONSE)
+                } else MockResponse().setBody("new")
+            }
+            val target = file("owned")
+            val alias = File(folder.root, "./owned").path
+            val owner = group.addTask(url("owner"), target.path)
+            val running = owner.start()
+            entered.await()
+            val temp = File(FilePathUtils.getTempFileName(target.path, null)).apply { writeText("saved") }
+            val rivalGroup = DownloadGroup("rival")
+            try {
+                val rival = rivalGroup.addTask(url("rival"), alias)
+                val sidecarTarget = DownloadTask(url("sidecar"), temp.path)
+                val standalone = DownloadTask(url("standalone"), alias)
+                for (task in listOf(rival, standalone, sidecarTarget)) {
+                    task.download()
+                    assertTrue(task.getState() is NodeState.Failed)
+                }
+                assertFalse(Downloader.deleteTempFile(alias, null))
+                assertEquals("saved", temp.readText())
+                assertEquals(1, server.requestCount)
+                owner.stop()
+                running.join()
+                assertTrue(Downloader.deleteTempFile(alias, null))
+                rival.download()
+                assertEquals(NodeState.Completed, rival.getState())
+                assertEquals("new", target.readText())
+            } finally {
+                rivalGroup.destroy()
+            }
+        }
+    }
+
+    @Test fun directRootDestructionUnregistersOnlyThatInstance() {
+        val key = "replace-root"
+        val first = Downloader.createDownloadGroup(key)
+        try {
+            first.addGroup(key).destroy()
+            DownloadGroup(key).destroy()
+            assertSame(first, Downloader.findDownloadGroup(key))
+            first.destroy()
+            assertNull(Downloader.findDownloadGroup(key))
+            val replacement = Downloader.findOrCreateDownloadGroup(key)
+            first.destroy()
+            assertNotSame(first, replacement)
+            assertSame(replacement, Downloader.findDownloadGroup(key))
+            replacement.addGroup("usable")
+        } finally {
+            Downloader.destroyGroup(key)
+        }
+    }
+
     @Test fun pauseAndImmediatelyResumeWithAQueuedTask() = runBlocking {
         withTimeout(8000) {
             val payload = ByteArray(65536) { (it % 251).toByte() }

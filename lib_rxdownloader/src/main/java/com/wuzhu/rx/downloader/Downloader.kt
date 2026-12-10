@@ -3,9 +3,7 @@ package com.wuzhu.rx.downloader
 import android.util.Log
 import androidx.annotation.Keep
 import com.wuzhu.rx.downloader.exceptions.DownloadException
-import com.wuzhu.rx.downloader.utils.FilePathUtils
 import okhttp3.OkHttpClient
-import java.io.File
 import java.util.concurrent.ConcurrentHashMap
 
 /**
@@ -61,7 +59,7 @@ object Downloader {
 
     @Suppress("unused")
     @JvmStatic
-    fun getDownloadGroups() = downloadGroups as Map<String, DownloadGroup>
+    fun getDownloadGroups() = downloadGroups.toMap()
 
     @JvmOverloads
     @JvmStatic
@@ -82,27 +80,27 @@ object Downloader {
     @JvmStatic
     @Synchronized
     fun destroyAllGroup() {
-        downloadGroups.forEach {
-            it.value.destroy()
-        }
-        downloadGroups.clear()
+        downloadGroups.values.toList().forEach { it.destroy() }
     }
 
     @JvmStatic
     @Synchronized
     fun destroyGroup(key: String) {
         findDownloadGroup(key)?.destroy()
-        downloadGroups.remove(key)
+    }
+
+    internal fun unregister(group: DownloadGroup) {
+        downloadGroups.remove(group.key, group)
     }
 
     @JvmStatic
     fun deleteTempFile(localFile: String, downloadingMd5: String?): Boolean {
-        val tempFile = File(FilePathUtils.getTempFileName(localFile, downloadingMd5))
-        DownloadSegments.discard(tempFile)
-        if (tempFile.exists()) {
-            return tempFile.delete()
+        val files = DownloadFiles(localFile, downloadingMd5)
+        if (!files.acquire()) return false
+        return try {
+            files.deletePartial()
+        } finally {
+            files.release()
         }
-        return false
     }
-
 }

@@ -12,22 +12,4 @@ object FilePathUtils {
         }
         return "$localFileName.tmp.$md5L"
     }
-
-    /**
-     * 从临时文件名中，获取md5
-     */
-    fun getCurrentMd5(tempFileName: String): String? {
-        return try {
-            val md5 = tempFileName.substring(tempFileName.lastIndexOf(".") + 1, tempFileName.length)
-            if (md5 == NO_MD5) {
-                null
-            } else {
-                md5
-            }
-        } catch (e: Exception) {
-            e.printStackTrace()
-            null
-        }
-    }
-
 }
