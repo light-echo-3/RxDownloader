@@ -2,9 +2,13 @@ package com.wuzhu.rx.downloader
 
 import java.io.DataInputStream
 import java.io.DataOutputStream
+import java.io.EOFException
 import java.io.File
+import java.io.FileInputStream
+import java.io.FileNotFoundException
 import java.io.IOException
 import java.io.RandomAccessFile
+import java.io.UTFDataFormatException
 import java.util.Collections
 
 internal data class DownloadSegment(val start: Long, val endExclusive: Long, var nextOffset: Long)
@@ -95,14 +99,22 @@ internal class DownloadSegments private constructor(
 
         fun open(temp: File, version: Representation): DownloadSegments {
             val file = checkpoint(temp)
-            if (file.isFile && temp.isFile) {
-                val saved = try {
-                    DataInputStream(file.inputStream().buffered()).use { read(it, file, temp, version) }
-                } catch (_: IOException) {
-                    null
+            val saved = file.openIfPresent()?.use { stream ->
+                // File.length() also returns zero on a stat error. Confirm an ambiguous zero
+                // through a descriptor before treating any committed ranges as invalid.
+                val length = temp.length().takeIf { it > 0 }
+                    ?: temp.openIfPresent()?.use { it.channel.size() }
+                    ?: return@use null
+                val input = DataInputStream(stream.buffered())
+                try {
+                    read(input, file, length, version)
+                } catch (_: EOFException) {
+                    null // A required field was truncated.
+                } catch (_: UTFDataFormatException) {
+                    null // A stored string is not valid modified UTF-8.
                 }
-                if (saved != null) return saved
             }
+            if (saved != null) return saved
             discard(temp)
             RandomAccessFile(temp, "rw").use {
                 it.setLength(0)
@@ -117,12 +129,22 @@ internal class DownloadSegments private constructor(
             return DownloadSegments(file, version, segments).also { it.save() }
         }
 
-        private fun read(input: DataInputStream, file: File, temp: File, version: Representation): DownloadSegments? {
+        private fun File.openIfPresent(): FileInputStream? = try {
+            inputStream()
+        } catch (error: FileNotFoundException) {
+            // java.io uses this exception for missing files, access failures and directories.
+            // A successful parent listing can confirm absence without truncating either file.
+            if (exists()) throw error
+            val names = absoluteFile.parentFile?.list() ?: throw error
+            if (name in names) throw error
+            null
+        }
+
+        private fun read(input: DataInputStream, file: File, length: Long, version: Representation): DownloadSegments? {
             if (input.readInt() != MAGIC || input.readUTF() != version.url ||
                 input.readUTF() != version.etag || input.readLong() != version.size) return null
             val count = input.readInt()
             if (count !in 1..MAX_REQUESTS_PER_FILE) return null
-            val length = temp.length()
             if (length > version.size) return null
             var expected = 0L
             val ranges = List(count) {
