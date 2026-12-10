@@ -87,8 +87,10 @@ class CoroutineDownloadTest {
                 server.enqueue(MockResponse().setBody(original))
                 task.download()
                 val initialRequests = server.requestCount
+                if (md5 == null) server.enqueue(MockResponse().setBody(original))
                 task.download()
-                assertEquals(initialRequests, server.requestCount)
+                val revalidationRequests = if (md5 == null) 1 else 0
+                assertEquals(initialRequests + revalidationRequests, server.requestCount)
                 val timestamp = target.lastModified()
                 server.enqueue(MockResponse().setBody("987654321"))
                 DownloadTask(url("B"), target.path).download()
@@ -100,7 +102,7 @@ class CoroutineDownloadTest {
                 server.enqueue(MockResponse().setBody(original))
                 task.download()
                 assertEquals(original, target.readText())
-                assertEquals(initialRequests + 3, server.requestCount)
+                assertEquals(initialRequests + revalidationRequests + 3, server.requestCount)
             }
         }
     }
@@ -233,7 +235,7 @@ class CoroutineDownloadTest {
             val empty = group.addGroup("empty")
             assertEquals(NodeSnapshot(NodeState.Idle, 0, 0), group.snapshot.value)
             server.enqueue(MockResponse().setBody("ab"))
-            val small = assets.addTask(url("small"), file("small").path)
+            val small = assets.addTask(url("small"), file("small").path, "187ef4436122d1cc2f40dc2b92f0eba0")
             small.download()
             server.enqueue(MockResponse().setBody("12345678").throttleBody(2, 1, TimeUnit.SECONDS))
             nested.addTask(url("large"), file("large").path)
@@ -367,16 +369,16 @@ class CoroutineDownloadTest {
             val finished = first.start()
             finished.join()
             first.start().join()
-            assertEquals(3, server.requestCount)
+            assertEquals(5, server.requestCount)
             group.stop()
             assertEquals(NodeState.Completed, first.getState())
-            assertEquals(3, server.requestCount)
+            assertEquals(5, server.requestCount)
             assertTrue(file("first").delete())
             val newRun = first.start()
             assertNotSame(finished, newRun)
             newRun.join()
             assertEquals("ok", file("first").readText())
-            assertEquals(4, server.requestCount)
+            assertEquals(6, server.requestCount)
         }
     }
 

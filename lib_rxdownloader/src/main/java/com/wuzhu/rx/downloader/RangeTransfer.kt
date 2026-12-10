@@ -20,6 +20,23 @@ import java.io.EOFException
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 
+internal data class RemoteFile(val url: String, val etag: String?, val size: Long?, val checksum: FileChecksum?) {
+    fun confirmedChecksum(saved: PublishedFile?): FileChecksum? {
+        if (saved == null || url != saved.url || (size != null && size != saved.size)) return null
+        if (etag != null && saved.etag != null && etag != saved.etag) return null
+        if (checksum == saved.checksum) return checksum
+        if (etag == null || etag != saved.etag) return null
+        // With the same strong validator, use the whole-file MD5 when the two responses
+        // supply different algorithms. Conflicting values for one algorithm require a fresh transfer.
+        return when {
+            checksum == null -> saved.checksum
+            checksum is FileChecksum.Md5 && saved.checksum is FileChecksum.Crc64 -> checksum
+            saved.checksum is FileChecksum.Md5 && checksum is FileChecksum.Crc64 -> saved.checksum
+            else -> null
+        }
+    }
+}
+
 /** One transfer attempt. All HTTP calls, including discovery and fallback, acquire a root permit. */
 internal class RangeTransfer(
     private val client: OkHttpClient,
@@ -35,39 +52,35 @@ internal class RangeTransfer(
         removeHeader("Range")
         removeHeader("If-Range")
         header("Accept-Encoding", "identity")
+        addHeader("Cache-Control", "no-cache")
     }.build()
 
     private class UnsafeRange : IOException()
     private sealed interface Probe {
         data class Version(val value: Representation, val checksum: FileChecksum?) : Probe
-        data class Full(val checksum: FileChecksum?) : Probe
+        data class Full(val file: RemoteFile) : Probe
+        data class Cached(val checksum: FileChecksum) : Probe
         object Fallback : Probe
     }
 
-    suspend fun download(): FileChecksum? {
-        val probe = try {
-            request(base.newBuilder().header("Range", "bytes=0-0").build()) { job, response ->
-                ensureDirectory()
-                when (response.code()) {
-                    200 -> Probe.Full(writeFull(job, response))
-                    400, 416, 501 -> Probe.Fallback
-                    206 -> probe(response)
-                    else -> throw IOException("HTTP ${response.code()}")
-                }
+    /** null means that both the current representation and the published local file were verified. */
+    suspend fun download(target: File? = null): RemoteFile? {
+        var probe = inspect(target)
+        if (probe is Probe.Cached) {
+            val checksum = probe.checksum
+            val matches = withContext(Dispatchers.IO) {
+                FileChecksum.matches(checkNotNull(target), null, checksum, coroutineContext.job)
             }
-        } catch (_: UnsafeRange) {
-            Probe.Fallback
+            if (matches) return null
+            probe = inspect(null)
         }
-        when (probe) {
-            is Probe.Full -> return probe.checksum
-            is Probe.Version -> {
-                try {
-                    return downloadRanges(probe)
-                } catch (_: UnsafeRange) {
-                    // coroutineScope has cancelled and joined all writers before reusing the file.
-                }
+        if (probe is Probe.Full) return probe.file
+        if (probe is Probe.Version) {
+            try {
+                return downloadRanges(probe)
+            } catch (_: UnsafeRange) {
+                // All sibling writers have stopped before the full response can reuse the file.
             }
-            Probe.Fallback -> Unit
         }
         return request(base) { job, response ->
             if (response.code() != 200) throw IOException("完整下载返回 HTTP ${response.code()}")
@@ -75,21 +88,59 @@ internal class RangeTransfer(
         }
     }
 
-    private fun probe(response: Response): Probe {
+    private suspend fun inspect(target: File?): Probe = withRequestPermit { job ->
+        ensureDirectory()
+        val saved = if (target != null && target.isFile) {
+            PublishedFile.read(temp)?.takeIf { it.size == target.length() }
+        } else null
+        val req = base.newBuilder().header("Range", "bytes=0-0").apply {
+            if (saved?.etag != null) header("If-None-Match", saved.etag)
+        }.build()
+        execute(job, req) { response ->
+            when (response.code()) {
+                200 -> {
+                    val meta = metadata(response, response.body()?.contentLength()?.takeIf { it >= 0 }, true)
+                    if (!identity(response) || response.header("Content-Range") != null) throw IOException("无效的完整文件响应")
+                    meta.confirmedChecksum(saved)?.let(Probe::Cached) ?: Probe.Full(writeFull(job, response))
+                }
+                304 -> {
+                    val meta = metadata(response, null, false)
+                    if (meta.etag != null && meta.etag == saved?.etag) {
+                        meta.confirmedChecksum(saved)?.let(Probe::Cached) ?: Probe.Fallback
+                    } else Probe.Fallback
+                }
+                206 -> try {
+                    probe(response, saved)
+                } catch (_: UnsafeRange) {
+                    Probe.Fallback
+                }
+                400, 412, 416, 501 -> Probe.Fallback
+                else -> throw IOException("HTTP ${response.code()}")
+            }
+        }
+    }
+
+    private fun metadata(response: Response, size: Long?, wholeBody: Boolean) = RemoteFile(
+        response.request().url().toString(), response.header("ETag")?.takeIf(STRONG_ETAG::matches),
+        size, FileChecksum.from(response, wholeBody),
+    )
+
+    private fun probe(response: Response, saved: PublishedFile?): Probe {
         val range = PROBE_RANGE.matchEntire(response.header("Content-Range").orEmpty()) ?: throw UnsafeRange()
         val size = range.groupValues[1].toLongOrNull() ?: throw UnsafeRange()
-        val etag = response.header("ETag").orEmpty()
-        if (size <= 0 || !STRONG_ETAG.matches(etag) || !identity(response)) throw UnsafeRange()
+        if (size <= 0 || !identity(response)) throw UnsafeRange()
         val body = response.body() ?: throw UnsafeRange()
         val input = body.byteStream()
         if (body.contentLength() != -1L && body.contentLength() != 1L) throw UnsafeRange()
         if (input.read() < 0) throw EOFException("探测响应提前结束")
         if (input.read() != -1) throw UnsafeRange()
-        val version = Representation(response.request().url().toString(), etag, size)
-        return Probe.Version(version, FileChecksum.from(response, wholeBody = size == 1L))
+        val meta = metadata(response, size, size == 1L)
+        meta.confirmedChecksum(saved)?.let { return Probe.Cached(it) }
+        val version = Representation(meta.url, meta.etag ?: throw UnsafeRange(), size)
+        return Probe.Version(version, meta.checksum)
     }
 
-    private suspend fun downloadRanges(probe: Probe.Version): FileChecksum? {
+    private suspend fun downloadRanges(probe: Probe.Version): RemoteFile {
         val version = probe.value
         val plan = withContext(Dispatchers.IO) {
             DownloadSegments.open(temp, version).also { it.remember(probe.checksum) }
@@ -103,7 +154,7 @@ internal class RangeTransfer(
         if (plan.downloaded != version.size || temp.inputStream().use { it.channel.size() } != version.size) {
             throw IOException("已下载区间与临时文件长度不一致")
         }
-        return plan.checksum
+        return RemoteFile(version.url, version.etag, version.size, plan.checksum)
     }
 
     private suspend fun downloadSegment(plan: DownloadSegments, segment: DownloadSegment) {
@@ -158,10 +209,11 @@ internal class RangeTransfer(
         }
     }
 
-    private fun writeFull(job: Job, response: Response): FileChecksum? {
+    private fun writeFull(job: Job, response: Response): RemoteFile {
         if (!identity(response) || response.header("Content-Range") != null) throw IOException("无效的完整文件响应")
         val body = response.body() ?: throw IOException("响应体为空")
         val total = body.contentLength().takeIf { it >= 0 }
+        var written = 0L
         RandomAccessFile(temp, "rw").use { file ->
             job.ensureActive()
             DownloadSegments.discard(temp)
@@ -169,7 +221,6 @@ internal class RangeTransfer(
             progress(0, total, SegmentProgress.Sequential)
             val buffer = ByteArray(DEFAULT_BUFFER_SIZE)
             val input = body.byteStream()
-            var written = 0L
             var reported = 0L
             var lastReport = System.nanoTime()
             try {
@@ -193,7 +244,7 @@ internal class RangeTransfer(
                 if (written != reported) progress(written, total, SegmentProgress.Sequential)
             }
         }
-        return FileChecksum.from(response, wholeBody = true)
+        return metadata(response, written, true)
     }
 
     private fun ensureDirectory() {
@@ -202,31 +253,37 @@ internal class RangeTransfer(
         }
     }
 
-    private suspend fun <T> request(req: Request, consume: (Job, Response) -> T): T = permits.withPermit {
+    private suspend fun <T> request(req: Request, consume: (Job, Response) -> T): T =
+        withRequestPermit { job -> execute(job, req) { consume(job, it) } }
+
+    private suspend fun <T> withRequestPermit(block: suspend (Job) -> T): T = permits.withPermit {
         withContext(Dispatchers.IO) {
             val job = coroutineContext.job
             job.ensureActive()
             onRunning()
-            suspendCancellableCoroutine { continuation ->
-                val call = client.newCall(req)
-                continuation.invokeOnCancellation { call.cancel() }
-                try {
-                    val value = call.execute().use { response ->
-                        try {
-                            job.ensureActive()
-                            consume(job, response)
-                        } catch (e: Exception) {
-                            call.cancel()
-                            throw e
-                        }
-                    }
-                    continuation.resume(value)
-                } catch (e: Exception) {
-                    continuation.resumeWithException(e)
-                }
-            }
+            block(job)
         }
     }
+
+    private suspend fun <T> execute(job: Job, req: Request, consume: (Response) -> T): T =
+        suspendCancellableCoroutine { continuation ->
+            val call = client.newCall(req)
+            continuation.invokeOnCancellation { call.cancel() }
+            try {
+                val value = call.execute().use { response ->
+                    try {
+                        job.ensureActive()
+                        consume(response)
+                    } catch (e: Exception) {
+                        call.cancel()
+                        throw e
+                    }
+                }
+                continuation.resume(value)
+            } catch (e: Exception) {
+                continuation.resumeWithException(e)
+            }
+        }
 
     private fun identity(response: Response) = response.header("Content-Encoding", "identity").equals("identity", true)
 

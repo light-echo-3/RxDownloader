@@ -1,11 +1,8 @@
 package com.wuzhu.rx.downloader
 
 import java.io.DataInputStream
-import java.io.DataOutputStream
 import java.io.EOFException
 import java.io.File
-import java.io.FileInputStream
-import java.io.FileNotFoundException
 import java.io.IOException
 import java.io.RandomAccessFile
 import java.io.UTFDataFormatException
@@ -53,9 +50,7 @@ internal class DownloadSegments private constructor(
     }
 
     private fun save() {
-        val staging = File(checkpoint.path + ".new")
-        staging.outputStream().use { file ->
-            val out = DataOutputStream(file.buffered())
+        writeRecord(checkpoint) { out ->
             out.writeInt(MAGIC)
             out.writeUTF(version.url)
             out.writeUTF(version.etag)
@@ -66,27 +61,12 @@ internal class DownloadSegments private constructor(
                 out.writeLong(segment.endExclusive)
                 out.writeLong(segment.nextOffset)
             }
-            when (val digest = checksum) {
-                null -> Unit
-                is FileChecksum.Md5 -> {
-                    out.writeByte(2)
-                    out.writeUTF(digest.base64)
-                }
-                is FileChecksum.Crc64 -> if (digest.value == null) {
-                    out.writeByte(3)
-                } else {
-                    out.writeByte(1)
-                    out.writeLong(digest.value.toLong())
-                }
-            }
-            out.flush()
-            file.fd.sync()
+            out.writeChecksum(checksum)
         }
-        if (!staging.renameTo(checkpoint)) throw IOException("无法替换区间断点文件")
     }
 
     companion object {
-        private const val MAGIC = 0x52585331
+        private const val MAGIC = 0x52585332
         const val MAX_REQUESTS_PER_FILE = 3
         private const val SEGMENT_BYTES = 256L * 1024
 
@@ -110,8 +90,10 @@ internal class DownloadSegments private constructor(
                     read(input, file, length, version)
                 } catch (_: EOFException) {
                     null // A required field was truncated.
+                } catch (_: InvalidRecord) {
+                    null
                 } catch (_: UTFDataFormatException) {
-                    null // A stored string is not valid modified UTF-8.
+                    null
                 }
             }
             if (saved != null) return saved
@@ -127,17 +109,6 @@ internal class DownloadSegments private constructor(
                 DownloadSegment(start, start + length, start).also { start = it.endExclusive }
             }
             return DownloadSegments(file, version, segments).also { it.save() }
-        }
-
-        private fun File.openIfPresent(): FileInputStream? = try {
-            inputStream()
-        } catch (error: FileNotFoundException) {
-            // java.io uses this exception for missing files, access failures and directories.
-            // A successful parent listing can confirm absence without truncating either file.
-            if (exists()) throw error
-            val names = absoluteFile.parentFile?.list() ?: throw error
-            if (name in names) throw error
-            null
         }
 
         private fun read(input: DataInputStream, file: File, length: Long, version: Representation): DownloadSegments? {
@@ -157,13 +128,7 @@ internal class DownloadSegments private constructor(
             }
             if (expected != version.size) return null
             val plan = DownloadSegments(file, version, ranges)
-            when (input.read()) {
-                -1 -> return plan // Existing checkpoints may contain just the ranges.
-                1 -> plan.checksum = FileChecksum.Crc64(input.readLong().toULong())
-                2 -> plan.checksum = FileChecksum.Md5(input.readUTF())
-                3 -> plan.checksum = FileChecksum.Crc64(null)
-                else -> return null
-            }
+            plan.checksum = input.readChecksum()
             return plan.takeIf { input.read() == -1 }
         }
     }

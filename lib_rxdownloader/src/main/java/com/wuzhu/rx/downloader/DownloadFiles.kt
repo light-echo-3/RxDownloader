@@ -27,7 +27,7 @@ internal class DownloadFiles(path: String, md5: String?) {
     fun release() = synchronized(inUse) { inUse.remove(target) }
 
     fun deletePartial(): Boolean {
-        DownloadSegments.discard(temp)
+        if (PublishedFile.read(temp) == null) DownloadSegments.discard(temp)
         if (staging.exists() && !staging.delete()) throw IOException("无法删除断点暂存文件")
         return temp.delete()
     }

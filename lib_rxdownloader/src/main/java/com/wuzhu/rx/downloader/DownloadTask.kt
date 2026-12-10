@@ -1,7 +1,6 @@
 package com.wuzhu.rx.downloader
 
 import androidx.annotation.Keep
-import com.wuzhu.rx.downloader.utils.MD5Utils
 import com.wuzhu.rx.downloader.exceptions.DownloadException
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineStart
@@ -54,8 +53,6 @@ class DownloadTask internal constructor(
     val segmentProgress = currentSegments.asStateFlow()
 
     private val fileLock = Mutex()
-    private var publishedChecksum: FileChecksum? = null
-    private var publishedSize: Long? = null
     private var lastRun: Job? = null
     private var pendingRuns = 0
     private val destination = files.target
@@ -150,15 +147,8 @@ class DownloadTask internal constructor(
 
     private suspend fun transfer(run: Job, httpClient: OkHttpClient, requestHeaders: Map<String, String>) {
         val target = files.target
-        var checksum = publishedChecksum
-        val cached = (!md5.isNullOrBlank() || checksum != null) && withContext(Dispatchers.IO) {
-            if (!target.isFile || (publishedSize != null && target.length() != publishedSize)) return@withContext false
-            try {
-                FileChecksum.verify(target, md5, checksum, run)
-                true
-            } catch (_: ChecksumMismatch) {
-                false
-            }
+        var cached = !md5.isNullOrBlank() && withContext(Dispatchers.IO) {
+            target.isFile && FileChecksum.matches(target, md5, null, run)
         }
         if (!cached) {
             val transfer = RangeTransfer(
@@ -183,14 +173,16 @@ class DownloadTask internal constructor(
                 },
             )
             try {
-                checksum = transfer.download()
-                withContext(Dispatchers.IO) {
-                    if (md5.isNullOrBlank() && checksum == null) {
-                        // No server digest: remember the content we actually publish for later cache checks.
-                        checksum = FileChecksum.Md5(MD5Utils.digest(temp, run).base64())
-                    } else {
-                        FileChecksum.verify(temp, md5, checksum, run)
+                val remote = transfer.download(target.takeIf { md5.isNullOrBlank() })
+                cached = remote == null
+                if (remote != null) withContext(Dispatchers.IO) {
+                    val checksum = FileChecksum.verify(temp, md5, remote.checksum, run)
+                    val record = PublishedFile(remote.url, remote.etag, checkNotNull(remote.size), checksum)
+                    synchronized(tree) {
+                        run.ensureActive()
+                        if (!temp.renameTo(target)) throw DownloadException("临时文件重命名失败")
                     }
+                    record.save(temp)
                 }
             } catch (error: ChecksumMismatch) {
                 files.deletePartial()
@@ -204,12 +196,8 @@ class DownloadTask internal constructor(
         }
         synchronized(tree) {
             run.ensureActive()
-            if (!cached && !temp.renameTo(target)) throw DownloadException("临时文件重命名失败")
-            DownloadSegments.checkpoint(temp).delete()
             if (cached) currentSegments.value = SegmentProgress.Cached
-            publishedChecksum = checksum
             val size = target.length()
-            publishedSize = size
             publish(NodeSnapshot(NodeState.Completed, size, size))
         }
     }

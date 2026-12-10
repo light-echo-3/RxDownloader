@@ -34,17 +34,27 @@ internal sealed class FileChecksum {
             else -> Crc64(null)
         }
 
-        fun verify(file: File, expectedMd5: String?, remote: FileChecksum?, job: Job) {
-            if (!expectedMd5.isNullOrBlank() || remote is Md5) {
-                val actual = MD5Utils.calculateMD5(file, job)
+        fun matches(file: File, expectedMd5: String?, checksum: FileChecksum?, job: Job): Boolean =
+            try {
+                verify(file, expectedMd5, checksum, job)
+                true
+            } catch (_: ChecksumMismatch) {
+                false
+            }
+
+        fun verify(file: File, expectedMd5: String?, remote: FileChecksum?, job: Job): FileChecksum {
+            if (!expectedMd5.isNullOrBlank() || remote is Md5 || remote == null) {
+                val digest = MD5Utils.digest(file, job)
+                val actual = digest.hex()
                 if ((!expectedMd5.isNullOrBlank() && !expectedMd5.equals(actual, ignoreCase = true)) ||
                     (remote is Md5 && ByteString.decodeBase64(remote.base64)?.hex() != actual)) {
                     throw ChecksumMismatch("下载文件 MD5 校验失败")
                 }
-            } else if (remote is Crc64) {
-                val crc = remote.value ?: throw ChecksumMismatch("整文件 CRC64 无效或不一致")
-                OssCrc64.verify(file, crc, job)
+                return Md5(digest.base64())
             }
+            val crc = (remote as Crc64).value ?: throw ChecksumMismatch("整文件 CRC64 无效或不一致")
+            OssCrc64.verify(file, crc, job)
+            return remote
         }
     }
 }
