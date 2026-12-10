@@ -19,6 +19,7 @@ import java.io.IOException
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
+import kotlin.time.Duration.Companion.milliseconds
 
 class CoroutineDownloadTest {
     @get:Rule val folder = TemporaryFolder()
@@ -59,7 +60,7 @@ class CoroutineDownloadTest {
     }
 
     @Test fun pausingSequentialDownloadFlushesWrittenBytesToTheGroup() = runBlocking {
-        withTimeout(5000) {
+        withTimeout(5000.milliseconds) {
             val target = file("pause-before-next-report")
             val length = 65536L
             server.enqueue(MockResponse().setBody(Buffer().write(ByteArray(length.toInt())))
@@ -67,7 +68,7 @@ class CoroutineDownloadTest {
             val task = group.addTask(url("slow"), target.path)
             val job = task.start()
             val temp = File(FilePathUtils.getTempFileName(target.path, null))
-            while (temp.length() != length) delay(5)
+            while (temp.length() != length) delay(5.milliseconds)
             task.stop()
             job.join()
             assertEquals(NodeState.Paused, task.getState())
@@ -78,7 +79,7 @@ class CoroutineDownloadTest {
     }
 
     @Test fun completedTaskRechecksTruncationAndEqualLengthReplacement() = runBlocking {
-        withTimeout(8000) {
+        withTimeout(8000.milliseconds) {
             for (md5 in listOf(null, "25f9e794323b453885f5181f1b624d0b")) {
                 val target = file("cache-$md5")
                 val original = "123456789"
@@ -119,7 +120,7 @@ class CoroutineDownloadTest {
     }
 
     @Test fun independentTreesTasksAndCleanupShareActiveFileOwnership() = runBlocking {
-        withTimeout(5000) {
+        withTimeout(5000.milliseconds) {
             val entered = CompletableDeferred<Unit>()
             respond { request ->
                 if (request.path == "/owner") {
@@ -177,7 +178,7 @@ class CoroutineDownloadTest {
     }
 
     @Test fun pauseAndImmediatelyResumeWithAQueuedTask() = runBlocking {
-        withTimeout(8000) {
+        withTimeout(8000.milliseconds) {
             val payload = ByteArray(65536) { (it % 251).toByte() }
             val requests = AtomicInteger()
             val queuedRequests = AtomicInteger()
@@ -226,7 +227,7 @@ class CoroutineDownloadTest {
     }
 
     @Test fun nestedProgressUsesBytesAndIgnoresEmptyGroups() = runBlocking {
-        withTimeout(8000) {
+        withTimeout(8000.milliseconds) {
             val assets = group.addGroup("assets")
             val nested = assets.addGroup("images")
             val empty = group.addGroup("empty")
@@ -258,7 +259,7 @@ class CoroutineDownloadTest {
     }
 
     @Test fun destroyingASubtreeReleasesTheRootPermitForItsSibling() = runBlocking {
-        withTimeout(5000) {
+        withTimeout(5000.milliseconds) {
             val entered = CompletableDeferred<Unit>()
             respond { request ->
                 if (request.path == "/blocked") {
@@ -285,7 +286,7 @@ class CoroutineDownloadTest {
     }
 
     @Test fun cancellingFirstWaiterAndObserverLeavesSharedDownloadRunning() = runBlocking {
-        withTimeout(8000) {
+        withTimeout(8000.milliseconds) {
             val entered = CompletableDeferred<Unit>()
             val release = CountDownLatch(1)
             respond {
@@ -320,7 +321,7 @@ class CoroutineDownloadTest {
     }
 
     @Test fun concurrentStartsAndStopsAreIdempotentForQueuedAndRunningTasks() = runBlocking {
-        withTimeout(8000) {
+        withTimeout(8000.milliseconds) {
             val entered = CompletableDeferred<Unit>()
             respond { request ->
                 if (request.path == "/first" && !entered.isCompleted) {
@@ -380,7 +381,7 @@ class CoroutineDownloadTest {
     }
 
     @Test fun errorReleasesPermitAndRetryHandlesServerIgnoringRange() = runBlocking {
-        withTimeout(5000) {
+        withTimeout(5000.milliseconds) {
             val requests = AtomicInteger()
             val payload = "new content".toByteArray()
             respond {
@@ -405,7 +406,7 @@ class CoroutineDownloadTest {
     }
 
     @Test fun startsQueuedTasksInOrderWithOnePermit() = runBlocking {
-        withTimeout(5000) {
+        withTimeout(5000.milliseconds) {
             repeat(4) { index ->
                 server.enqueue(MockResponse().setBody("file$index"))
                 group.addTask(url("file$index"), file("file$index").path)
@@ -417,7 +418,7 @@ class CoroutineDownloadTest {
     }
 
     @Test fun groupDestroyCancelsTwoActiveDownloadsAndOneWaiting() = runBlocking {
-        withTimeout(5000) {
+        withTimeout(5000.milliseconds) {
             val requests = AtomicInteger()
             val twoActive = CompletableDeferred<Unit>()
             respond {
@@ -445,7 +446,7 @@ class CoroutineDownloadTest {
         server.enqueue(MockResponse().setBody("wrong"))
         val target = file("existing").apply { writeText("old") }
         val task = DownloadTask(url("invalid"), target.path, "c1a5298f939e87e8f962a5edfc206918")
-        withTimeout(5000) { task.download() }
+        withTimeout(5000.milliseconds) { task.download() }
         assertTrue(task.getState() is NodeState.Failed)
         assertEquals("old", target.readText())
         assertFalse(task.isTempFileExists())
