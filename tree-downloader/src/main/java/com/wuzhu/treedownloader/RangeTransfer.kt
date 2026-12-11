@@ -6,7 +6,6 @@ import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.job
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
@@ -17,8 +16,6 @@ import java.io.File
 import java.io.IOException
 import java.io.RandomAccessFile
 import java.io.EOFException
-import kotlin.coroutines.resume
-import kotlin.coroutines.resumeWithException
 
 internal data class RemoteFile(val url: String, val etag: String?, val size: Long?, val checksum: FileChecksum?) {
     fun confirmedChecksum(saved: PublishedFile?): FileChecksum? {
@@ -97,7 +94,7 @@ internal class RangeTransfer(
         val req = base.newBuilder().header("Range", "bytes=0-0").apply {
             if (saved?.etag != null) header("If-None-Match", saved.etag)
         }.build()
-        execute(job, req) { response ->
+        client.newCall(req).executeCancellable { response ->
             when (response.code()) {
                 200 -> {
                     val meta = metadata(response, response.body()?.contentLength()?.takeIf { it >= 0 }, true)
@@ -262,7 +259,7 @@ internal class RangeTransfer(
     }
 
     private suspend fun <T> request(req: Request, consume: (Job, Response) -> T): T =
-        withRequestPermit { job -> execute(job, req) { consume(job, it) } }
+        withRequestPermit { job -> client.newCall(req).executeCancellable { consume(job, it) } }
 
     private suspend fun <T> withRequestPermit(block: suspend (Job) -> T): T = permits.withPermit {
         withContext(Dispatchers.IO) {
@@ -272,26 +269,6 @@ internal class RangeTransfer(
             block(job)
         }
     }
-
-    private suspend fun <T> execute(job: Job, req: Request, consume: (Response) -> T): T =
-        suspendCancellableCoroutine { continuation ->
-            val call = client.newCall(req)
-            continuation.invokeOnCancellation { call.cancel() }
-            try {
-                val value = call.execute().use { response ->
-                    try {
-                        job.ensureActive()
-                        consume(response)
-                    } catch (e: Exception) {
-                        call.cancel()
-                        throw e
-                    }
-                }
-                continuation.resume(value)
-            } catch (e: Exception) {
-                continuation.resumeWithException(e)
-            }
-        }
 
     private fun identity(response: Response) = response.header("Content-Encoding", "identity").equals("identity", true)
 

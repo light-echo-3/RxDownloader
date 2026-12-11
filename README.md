@@ -8,6 +8,20 @@
 
 该前缀的对象支持公开读取，列目录需要授权。APK 内置 `app/src/main/assets/game-test.json`，可直接运行。OSS 内容变更后，在本机配置具备列目录权限的 `OSS_ACCESS_KEY_ID`、`OSS_ACCESS_KEY_SECRET`（临时凭据另设 `OSS_SESSION_TOKEN`），用安装了 `oss2` 的 Python 运行 `python3 app/scripts/refresh_game_test.py`，再构建 Demo。
 
+首次建立 Demo 下载树时，页面向 OSS 的 `gameList.json` 并发发送 `min(需要联网的文件数, 根组并发上限, 3)` 个 `HEAD` 请求。当前清单没有预期 MD5，已有本地文件也需要确认远端版本，因此每个清单条目都计入。空清单跳过预热，点击下载无需等待预热完成。对照测试可以传入 `--ei ossWarmupCount 1` 降低上限，或用 `--ez ossWarmup false` 关闭预热。
+
+用 `adb logcat -s OssTiming:I` 查看首批 4 个请求。`req=0` 表示预热，`conn` 是进程内的连接编号，`connects` 是本次调用触发建连的次数，`protocol` 是协商的协议。`event=body` 在应用首次读到响应体字节时记录，`clickMs` 和 `callMs` 分别从点击和 OkHttp 调用开始计时。
+
+Pixel 7（Android 16、Wi-Fi）各 6 轮实测均为 HTTP/1.1。每轮使用新进程和空下载目录，预热组在 HEAD 完成后点击。点击到首个响应体字节的中位数从 331 ms 降至 120 ms；首批 4 个请求中，预热组每轮复用 1 条连接、新建 3 条。详见[逐请求数据](app/benchmarks/oss-first-byte-pixel7.csv)。
+
+同机另做 1 条与 3 条预热的交错对照，各 8 轮，均为 HTTP/1.1。点击到首个响应体字节的中位数分别为 103 和 97.5 ms，首批 4 个请求全部读到首字节分别为 395.5 和 295 ms。两组各有 32 个下载请求，分别有 8 个和 26 个使用了预热连接。详见[逐请求数据](app/benchmarks/oss-prewarm-1-vs-3-pixel7.csv)。
+
+## SDK 连接预热
+
+`group.warmUp(url, networkFiles)` 异步向指定资源发送 HEAD，返回可取消的 `Job`。业务方在预计即将下载时调用，传入同一来源下本次需要联网的文件数。SDK 使用该组的请求头、下载客户端和根组并发许可，最多预热 3 条，可用 `limit` 进一步调低。实际连接数取决于协商协议和连接复用情况。
+
+同组再次预热会替换上一批；调用该组的 `start()`、`stop()` 或 `destroy()` 会取消其未完成的预热。已建立且空闲的连接可由后续下载复用。
+
 ## 下载树
 
 ```kotlin

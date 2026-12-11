@@ -17,7 +17,6 @@ import com.wuzhu.treedownloader.NodeState
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.launch
-import okhttp3.HttpUrl
 import org.json.JSONArray
 import java.io.File
 
@@ -41,7 +40,16 @@ class MainActivity : AppCompatActivity() {
                 val manifest = assets.open("game-test.json").bufferedReader().use { JSONArray(it.readText()) }
                 // A recreated Activity can arrive while its predecessor is still building the same tree.
                 synchronized(root) {
-                    if (root.children.isEmpty()) addFiles(root, manifest, folder)
+                    if (root.children.isEmpty()) {
+                        root.client = OssNetwork.client
+                        addFiles(root, manifest, folder)
+                        if (intent.getBooleanExtra("ossWarmup", true)) {
+                            // No expected MD5 is supplied, so even existing files need an OSS version probe.
+                            val url = OssNetwork.base.newBuilder().addPathSegment("gameList.json").build()
+                            root.warmUp(url.toString(), manifest.length(),
+                                limit = intent.getIntExtra("ossWarmupCount", Int.MAX_VALUE))
+                        }
+                    }
                 }
                 folder to manifest
             }
@@ -50,7 +58,10 @@ class MainActivity : AppCompatActivity() {
             action.setOnClickListener {
                 when (root.getState()) {
                     NodeState.Running, NodeState.Queued -> root.stop()
-                    else -> root.start()
+                    else -> {
+                        OssNetwork.beginBatch()
+                        root.start()
+                    }
                 }
             }
             repeatOnLifecycle(Lifecycle.State.STARTED) {
@@ -84,7 +95,6 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun addFiles(root: DownloadGroup, entries: JSONArray, destination: File) {
-        val base = HttpUrl.parse("https://tietie-static-res.oss-cn-hangzhou.aliyuncs.com/games/game/test/")!!
         val groups = mutableMapOf("" to root)
         for (index in 0 until entries.length()) {
             val relative = entries.getJSONObject(index).getString("path")
@@ -96,7 +106,7 @@ class MainActivity : AppCompatActivity() {
                 prefix += "$directory/"
                 group = groups.getOrPut(prefix) { group.addGroup(directory) }
             }
-            val url = base.newBuilder().apply { parts.forEach { addPathSegment(it) } }.build()
+            val url = OssNetwork.base.newBuilder().apply { parts.forEach { addPathSegment(it) } }.build()
             group.addTask(url.toString(), File(destination, relative).path)
         }
     }

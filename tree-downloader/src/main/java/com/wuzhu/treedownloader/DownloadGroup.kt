@@ -4,12 +4,18 @@ import androidx.annotation.Keep
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.sync.Semaphore
+import okhttp3.CacheControl
 import okhttp3.OkHttpClient
+import okhttp3.Request
+import java.io.IOException
 import java.io.File
 
 /** 同一棵树共享执行作用域、并发许可和节点更新锁。 */
@@ -36,6 +42,9 @@ class DownloadGroup internal constructor(
     constructor(key: String, limit: Int, client: OkHttpClient? = null) :
         this(key, DownloadConfig(maxConcurrentRequests = limit), client)
 
+    /** All groups in the tree share the configuration of the root. */
+    val config: DownloadConfig get() = tree.config
+
     @Volatile
     override var parent = parent
         private set
@@ -45,6 +54,7 @@ class DownloadGroup internal constructor(
     private val current = MutableStateFlow(NodeSnapshot(NodeState.Idle, 0, 0))
     override val snapshot = current.asStateFlow()
     private val headers = mutableMapOf<String, String>()
+    private var warmup: Job? = null
     private var started = false
     private var destroyed = false
     private var containsTasks = false
@@ -72,8 +82,39 @@ class DownloadGroup internal constructor(
         }
     }
 
+    /**
+     * Warm the connection pool for [url] with concurrent HEAD requests. [networkFiles] counts
+     * files on that origin expected to need the network. A new warm-up replaces this group's
+     * previous one. Network failures are best effort and never change the download snapshot.
+     */
+    @JvmOverloads
+    fun warmUp(url: String, networkFiles: Int, limit: Int = 3): Job = synchronized(tree) {
+        check(!destroyed) { "下载组已销毁" }
+        require(networkFiles >= 0) { "需要联网的文件数不能为负数" }
+        val count = minOf(networkFiles, config.maxConcurrentRequests, limit.coerceIn(0, 3))
+        val request = Request.Builder().url(url).head().apply {
+            headers.forEach { (key, value) -> header(key, value) }
+        }.cacheControl(CacheControl.FORCE_NETWORK).build()
+        val configuredClient = client
+        warmup?.cancel()
+        tree.scope.launch {
+            repeat(count) {
+                launch {
+                    tree.permits.withPermit {
+                        try {
+                            (configuredClient ?: defaultDownloadClient).newCall(request).executeCancellable { }
+                        } catch (_: IOException) {
+                            // Downloads retry with their own requests when the caller starts the group.
+                        }
+                    }
+                }
+            }
+        }.also { warmup = it }
+    }
+
     fun start(): Unit = synchronized(tree) {
         check(!destroyed) { "下载组已销毁" }
+        warmup?.cancel()
         started = true
         for (child in members) {
             when (child) {
@@ -84,6 +125,7 @@ class DownloadGroup internal constructor(
     }
 
     fun stop(): Unit = synchronized(tree) {
+        warmup?.cancel()
         started = false
         for (child in members) {
             when (child) {
@@ -97,6 +139,7 @@ class DownloadGroup internal constructor(
         if (destroyed) return
         if (parent == null) Downloader.unregister(this)
         destroyed = true
+        warmup?.cancel()
         started = false
         for (child in members.toList()) {
             when (child) {

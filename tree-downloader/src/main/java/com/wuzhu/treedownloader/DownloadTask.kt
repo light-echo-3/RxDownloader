@@ -17,7 +17,6 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import okhttp3.OkHttpClient
-import java.util.concurrent.TimeUnit
 
 @Keep
 class DownloadTask internal constructor(
@@ -38,9 +37,6 @@ class DownloadTask internal constructor(
 
     companion object {
         private val activeStates = setOf(NodeState.Queued, NodeState.Running)
-        private val defaultClient by lazy {
-            OkHttpClient.Builder().connectTimeout(15, TimeUnit.SECONDS).build()
-        }
     }
 
     @Volatile
@@ -61,7 +57,7 @@ class DownloadTask internal constructor(
     private val headers = mutableMapOf<String, String>()
     @Volatile private var configuredClient: OkHttpClient? = null
     var client: OkHttpClient?
-        get() = configuredClient ?: defaultClient
+        get() = configuredClient ?: defaultDownloadClient
         set(value) { configuredClient = value }
 
     init {
@@ -92,7 +88,7 @@ class DownloadTask internal constructor(
                     try {
                         withContext(tree.starts) {
                             files.checkWorkPaths()
-                            transfer(run, httpClient ?: defaultClient, requestHeaders)
+                            transfer(run, httpClient ?: defaultDownloadClient, requestHeaders)
                         }
                     } finally {
                         files.release()
