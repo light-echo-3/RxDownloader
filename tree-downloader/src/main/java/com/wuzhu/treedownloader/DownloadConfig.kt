@@ -2,7 +2,7 @@ package com.wuzhu.treedownloader
 
 /** Target range size in bytes and simultaneous HTTP requests per root (or standalone task). */
 data class DownloadConfig @JvmOverloads constructor(
-    val segmentSizeBytes: Long = 4L * 1024 * 1024,
+    val segmentSizeBytes: Long = 512L * 1024,
     val maxConcurrentRequests: Int = 8,
 ) {
     init {
