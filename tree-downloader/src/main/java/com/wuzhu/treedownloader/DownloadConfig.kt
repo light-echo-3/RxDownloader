@@ -1,8 +1,8 @@
 package com.wuzhu.treedownloader
 
-/** Target range size in bytes and simultaneous HTTP requests per root (or standalone task). */
+/** By default each file uses one resumable range. Set a smaller target size to enable splitting. */
 data class DownloadConfig @JvmOverloads constructor(
-    val segmentSizeBytes: Long = 512L * 1024,
+    val segmentSizeBytes: Long = Long.MAX_VALUE,
     val maxConcurrentRequests: Int = 8,
 ) {
     init {
