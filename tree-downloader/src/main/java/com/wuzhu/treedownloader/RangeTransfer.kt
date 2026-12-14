@@ -6,7 +6,6 @@ import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.job
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
@@ -39,11 +38,10 @@ internal class RangeTransfer(
     private val client: OkHttpClient,
     url: String,
     headers: Map<String, String>,
-    private val permits: Semaphore,
+    private val tree: DownloadTree,
     private val temp: File,
     private val onRunning: () -> Unit,
     private val progress: (Long, Long?, SegmentProgress) -> Unit,
-    private val config: DownloadConfig = DownloadConfig(),
 ) {
     private val base = Request.Builder().url(url).apply {
         headers.forEach { (name, value) -> header(name, value) }
@@ -141,13 +139,13 @@ internal class RangeTransfer(
     private suspend fun downloadRanges(probe: Probe.Version): RemoteFile {
         val version = probe.value
         val plan = withContext(Dispatchers.IO) {
-            DownloadSegments.open(temp, version, config.segmentSizeBytes).also { it.remember(probe.checksum) }
+            DownloadSegments.open(temp, version, tree.config.segmentSizeBytes).also { it.remember(probe.checksum) }
         }
         progress(plan.downloaded, version.size, plan.snapshot())
         coroutineScope {
             val pending = plan.segments.filter { it.nextOffset < it.endExclusive }
             val work = pending.iterator()
-            repeat(minOf(pending.size, config.maxConcurrentRequests)) {
+            repeat(minOf(pending.size, tree.config.maxConcurrentRequests)) {
                 launch {
                     while (true) {
                         val segment = synchronized(work) { if (work.hasNext()) work.next() else null } ?: break
@@ -186,7 +184,7 @@ internal class RangeTransfer(
             RandomAccessFile(temp, "rw").use { file ->
                 file.seek(offset)
                 val input = body.byteStream()
-                val buffer = ByteArray(DEFAULT_BUFFER_SIZE)
+                val buffer = ByteArray(tree.rateLimiter?.bufferSize ?: DEFAULT_BUFFER_SIZE)
                 var position = offset
                 var committed = offset
                 var lastSync = System.nanoTime()
@@ -195,6 +193,7 @@ internal class RangeTransfer(
                     val remaining = minOf(buffer.size.toLong(), segment.endExclusive - position).toInt()
                     val count = input.read(buffer, 0, remaining)
                     if (count < 0) throw EOFException("分块响应提前结束")
+                    tree.rateLimiter?.acquire(count)
                     file.write(buffer, 0, count)
                     position += count
                     val now = System.nanoTime()
@@ -214,7 +213,7 @@ internal class RangeTransfer(
         }
     }
 
-    private fun writeFull(job: Job, response: Response): RemoteFile {
+    private suspend fun writeFull(job: Job, response: Response): RemoteFile {
         if (!identity(response) || response.header("Content-Range") != null) throw IOException("无效的完整文件响应")
         val body = response.body() ?: throw IOException("响应体为空")
         val total = body.contentLength().takeIf { it >= 0 }
@@ -224,7 +223,7 @@ internal class RangeTransfer(
             DownloadSegments.discard(temp)
             file.setLength(0)
             progress(0, total, SegmentProgress.Sequential)
-            val buffer = ByteArray(DEFAULT_BUFFER_SIZE)
+            val buffer = ByteArray(tree.rateLimiter?.bufferSize ?: DEFAULT_BUFFER_SIZE)
             val input = body.byteStream()
             var reported = 0L
             var lastReport = System.nanoTime()
@@ -234,6 +233,7 @@ internal class RangeTransfer(
                     val count = input.read(buffer)
                     if (count < 0) break
                     if (total != null && count > total - written) throw IOException("完整响应超过声明长度")
+                    tree.rateLimiter?.acquire(count)
                     file.write(buffer, 0, count)
                     written += count
                     val now = System.nanoTime()
@@ -258,10 +258,10 @@ internal class RangeTransfer(
         }
     }
 
-    private suspend fun <T> request(req: Request, consume: (Job, Response) -> T): T =
+    private suspend fun <T> request(req: Request, consume: suspend (Job, Response) -> T): T =
         withRequestPermit { job -> client.newCall(req).executeCancellable { consume(job, it) } }
 
-    private suspend fun <T> withRequestPermit(block: suspend (Job) -> T): T = permits.withPermit {
+    private suspend fun <T> withRequestPermit(block: suspend (Job) -> T): T = tree.permits.withPermit {
         withContext(Dispatchers.IO) {
             val job = coroutineContext.job
             job.ensureActive()

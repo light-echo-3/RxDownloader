@@ -123,7 +123,7 @@ class SegmentDownloadTest {
                 server.enqueue(response)
                 val reports = mutableListOf<Long>()
                 val transfer = RangeTransfer(OkHttpClient(), server.url("/full").toString(), emptyMap(),
-                    kotlinx.coroutines.sync.Semaphore(1), File(directory.root, "body"), {}, { count, _, _ -> reports.add(count) })
+                    DownloadTree(DownloadConfig(maxConcurrentRequests = 1)), File(directory.root, "body"), {}, { count, _, _ -> reports.add(count) })
                 val result = runCatching { transfer.download() }
                 if (truncate) assertTrue(result.exceptionOrNull() is IOException) else result.getOrThrow()
                 assertEquals(0L, reports.first())

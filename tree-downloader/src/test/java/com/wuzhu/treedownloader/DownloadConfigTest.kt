@@ -24,8 +24,67 @@ class DownloadConfigTest {
     @get:Rule val directory = TemporaryFolder()
 
     @Test fun invalidSizesAndLimitsAreRejected() {
+        assertNull(DownloadConfig().maxBytesPerSecond)
+        assertThrows(IllegalArgumentException::class.java) { DownloadConfig(maxBytesPerSecond = 0) }
+        assertThrows(IllegalArgumentException::class.java) { DownloadConfig(maxBytesPerSecond = -1) }
         assertThrows(IllegalArgumentException::class.java) { DownloadConfig(segmentSizeBytes = 0) }
         assertThrows(IllegalArgumentException::class.java) { DownloadConfig(maxConcurrentRequests = 0) }
+    }
+
+    @Test fun nestedSequentialAndSegmentedDownloadsShareOneRateLimit() = runBlocking {
+        withTimeout(10.seconds) {
+            val content = ByteArray(32 * 1024) { it.toByte() }
+            val config = DownloadConfig(segmentSizeBytes = 8192, maxBytesPerSecond = 64 * 1024)
+            val root = DownloadGroup("limited", config)
+            MockWebServer().use { server ->
+                server.setDispatcher(object : Dispatcher() {
+                    override fun dispatch(request: RecordedRequest): MockResponse {
+                        if (request.path == "/full") return MockResponse().setBody(Buffer().write(content))
+                        val range = request.getHeader("Range")!!.removePrefix("bytes=")
+                        val (start, end) = range.split('-').map(String::toInt)
+                        return MockResponse().setResponseCode(206).setHeader("ETag", "\"v1\"")
+                            .setHeader("Content-Range", "bytes $range/${content.size}")
+                            .setBody(Buffer().write(content, start, end - start + 1))
+                    }
+                })
+                try {
+                    val full = File(directory.root, "full")
+                    val ranged = File(directory.root, "ranged")
+                    root.addTask(server.url("/full").toString(), full.path)
+                    root.addGroup("nested").addTask(server.url("/ranged").toString(), ranged.path)
+                    val start = System.nanoTime()
+                    root.start()
+                    root.snapshot.first { it.state == NodeState.Completed || it.state is NodeState.Failed }
+                    val elapsed = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start)
+                    assertEquals(NodeState.Completed, root.getState())
+                    assertTrue("64 KiB at 64 KiB/s took $elapsed ms", elapsed >= 980)
+                    assertEquals(6, server.requestCount) // Full response, range probe, four data ranges.
+                    assertArrayEquals(content, full.readBytes())
+                    assertArrayEquals(content, ranged.readBytes())
+                } finally { root.destroy() }
+            }
+        }
+    }
+
+    @Test fun standaloneTaskCanPauseAndRestartWhileRateLimited() = runBlocking {
+        withTimeout(8.seconds) {
+            MockWebServer().use { server ->
+                server.enqueue(MockResponse().setBody("long first response"))
+                server.enqueue(MockResponse().setBody("x"))
+                val target = File(directory.root, "slow")
+                val task = DownloadTask(server.url("/slow").toString(), target.path,
+                    config = DownloadConfig(maxBytesPerSecond = 1))
+                val first = task.start()
+                task.snapshot.first { it.downloadedBytes == 1L }
+                task.stop()
+                first.join()
+                assertEquals(NodeState.Paused, task.getState())
+                assertFalse(target.exists())
+                task.download()
+                assertEquals(NodeState.Completed, task.getState())
+                assertEquals("x", target.readText())
+            }
+        }
     }
 
     @Test fun resumeKeepsSavedRangesWhenTheConfiguredSizeChanges() {

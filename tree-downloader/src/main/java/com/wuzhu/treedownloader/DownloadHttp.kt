@@ -1,5 +1,8 @@
 package com.wuzhu.treedownloader
 
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.suspendCancellableCoroutine
 import okhttp3.Call
@@ -14,21 +17,24 @@ internal val defaultDownloadClient by lazy {
 }
 
 /** Caller runs on IO and holds the root request permit until the response is closed. */
-internal suspend fun <T> Call.executeCancellable(consume: (Response) -> T): T =
+internal suspend fun <T> Call.executeCancellable(consume: suspend (Response) -> T): T = coroutineScope {
     suspendCancellableCoroutine { continuation ->
         continuation.invokeOnCancellation { cancel() }
-        try {
-            val value = execute().use { response ->
-                try {
-                    continuation.context.ensureActive()
-                    consume(response)
-                } catch (e: Exception) {
-                    cancel()
-                    throw e
+        launch(start = CoroutineStart.UNDISPATCHED) {
+            try {
+                ensureActive()
+                val value = execute().use { response ->
+                    try {
+                        consume(response)
+                    } catch (e: Exception) {
+                        cancel()
+                        throw e
+                    }
                 }
+                continuation.resume(value)
+            } catch (e: Exception) {
+                continuation.resumeWithException(e)
             }
-            continuation.resume(value)
-        } catch (e: Exception) {
-            continuation.resumeWithException(e)
         }
     }
+}

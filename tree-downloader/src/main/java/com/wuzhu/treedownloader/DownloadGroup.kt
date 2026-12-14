@@ -25,6 +25,7 @@ internal class DownloadTree(val config: DownloadConfig) {
     val starts = Dispatchers.IO.limitedParallelism(1)
     val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     val permits = Semaphore(config.maxConcurrentRequests)
+    val rateLimiter = config.maxBytesPerSecond?.let(::DownloadRateLimiter)
     val destinations = mutableSetOf<File>()
 }
 

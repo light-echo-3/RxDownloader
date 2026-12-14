@@ -153,7 +153,7 @@ class DownloadTask internal constructor(
         }
         if (!cached) {
             val transfer = RangeTransfer(
-                httpClient, downloadUrl, requestHeaders, tree.permits, temp, config = tree.config,
+                httpClient, downloadUrl, requestHeaders, tree, temp,
                 onRunning = {
                     synchronized(tree) {
                         run.ensureActive()
