@@ -93,10 +93,32 @@ class DownloadConfigTest {
         val first = DownloadSegments.open(temp, version, segmentSizeBytes = 8)
         assertEquals(listOf(7L, 7L, 7L, 6L, 6L), first.segments.map { it.endExclusive - it.start })
         temp.writeBytes(byteArrayOf(1, 2))
-        first.commit(first.segments.first(), 2) { _, _, _ -> }
+        first.saveTestOffset(temp, first.segments.first(), 2)
         val resumed = DownloadSegments.open(temp, version, segmentSizeBytes = 16)
         assertEquals(first.snapshot(), resumed.snapshot())
         assertEquals(2L, resumed.downloaded)
+    }
+
+    @Test fun unsafeInitialRangeFallsBackToFreshFullResponse() = runBlocking {
+        withTimeout(10.seconds) {
+            MockWebServer().use { server ->
+                for ((index, headers) in listOf(
+                    "bytes 0-0/3" to "\"v1\"", "bytes 1-2/3" to "\"v1\"",
+                    "bytes 0-2/3" to "W/\"weak\"", "bytes 0-2/3" to "\"v1\"",
+                ).withIndex()) {
+                    server.enqueue(MockResponse().setResponseCode(206).setBody("x")
+                        .setHeader("ETag", headers.second).setHeader("Content-Range", headers.first))
+                    server.enqueue(MockResponse().setBody("new"))
+                    val target = File(directory.root, "fallback-$index")
+                    val task = DownloadTask(server.url("/file").toString(), target.path)
+                    task.download()
+                    assertEquals(NodeState.Completed, task.getState())
+                    assertEquals("bytes=0-", server.takeRequest().getHeader("Range"))
+                    assertNull(server.takeRequest().getHeader("Range"))
+                    assertEquals("new", target.readText())
+                }
+            }
+        }
     }
 
     @Test fun defaultSingleRangeResumesAfterAnInterruptedResponse() = runBlocking {
@@ -110,14 +132,13 @@ class DownloadConfigTest {
                 .setBody(Buffer().write(content, start, last - start + 1))
             MockWebServer().use { server ->
                 val url = server.url("/asset").toString()
-                server.enqueue(response(0, 0))
                 server.enqueue(response(0, end).setBody(Buffer().write(content, 0, received))
                     .setHeader("Content-Length", content.size).setSocketPolicy(SocketPolicy.DISCONNECT_AT_END))
                 val first = DownloadTask(url, target.path)
                 first.download()
                 assertTrue(first.getState() is NodeState.Failed)
-                assertEquals("bytes=0-0", server.takeRequest().getHeader("Range"))
-                assertEquals("bytes=0-$end", server.takeRequest().getHeader("Range"))
+                assertEquals("bytes=0-", server.takeRequest().getHeader("Range"))
+                assertEquals(1, server.requestCount)
                 val offset = first.snapshot.value.downloadedBytes.toInt()
                 assertTrue(offset in 1..received)
                 assertFalse(target.exists())
@@ -146,21 +167,18 @@ class DownloadConfigTest {
             MockWebServer().use { server ->
                 server.setDispatcher(object : Dispatcher() {
                     override fun dispatch(request: RecordedRequest): MockResponse {
-                        val probe = request.getHeader("If-Range") == null
-                        if (!probe) {
-                            paths.add(request.path!!)
-                            val count = active.incrementAndGet()
-                            peak.updateAndGet { maxOf(it, count) }
-                            ready.countDown()
-                            try {
-                                if (!ready.await(5, TimeUnit.SECONDS)) return MockResponse().setResponseCode(503)
-                            } finally {
-                                active.decrementAndGet()
-                            }
+                        if (request.getHeader("Range") != "bytes=0-") return MockResponse().setResponseCode(400)
+                        paths.add(request.path!!)
+                        val count = active.incrementAndGet()
+                        peak.updateAndGet { maxOf(it, count) }
+                        ready.countDown()
+                        try {
+                            if (!ready.await(5, TimeUnit.SECONDS)) return MockResponse().setResponseCode(503)
+                        } finally {
+                            active.decrementAndGet()
                         }
-                        val range = if (probe) "0-0" else "0-1"
                         return MockResponse().setResponseCode(206).setHeader("ETag", "\"v1\"")
-                            .setHeader("Content-Range", "bytes $range/2").setBody(if (probe) "a" else "ab")
+                            .setHeader("Content-Range", "bytes 0-1/2").setBody("ab")
                     }
                 })
                 try {

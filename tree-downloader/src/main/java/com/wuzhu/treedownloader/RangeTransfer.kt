@@ -11,6 +11,7 @@ import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.Response
+import okhttp3.ResponseBody
 import java.io.File
 import java.io.IOException
 import java.io.RandomAccessFile
@@ -89,7 +90,9 @@ internal class RangeTransfer(
         val saved = if (target != null && target.isFile) {
             PublishedFile.read(temp)?.takeIf { it.size == target.length() }
         } else null
-        val req = base.newBuilder().header("Range", "bytes=0-0").apply {
+        val direct = tree.config.segmentSizeBytes == Long.MAX_VALUE &&
+            !temp.exists() && !DownloadSegments.checkpoint(temp).exists()
+        val req = base.newBuilder().header("Range", if (direct) "bytes=0-" else "bytes=0-0").apply {
             if (saved?.etag != null) header("If-None-Match", saved.etag)
         }.build()
         client.newCall(req).executeCancellable { response ->
@@ -106,7 +109,7 @@ internal class RangeTransfer(
                     } else Probe.Fallback
                 }
                 206 -> try {
-                    probe(response, saved)
+                    if (direct) receiveFirstRange(job, response) else probe(response, saved)
                 } catch (_: UnsafeRange) {
                     Probe.Fallback
                 }
@@ -120,6 +123,19 @@ internal class RangeTransfer(
         response.request().url().toString(), response.header("ETag")?.takeIf(STRONG_ETAG::matches),
         size, FileChecksum.from(response, wholeBody),
     )
+
+    private suspend fun receiveFirstRange(job: Job, response: Response): Probe.Full {
+        val match = WHOLE_RANGE.matchEntire(response.header("Content-Range").orEmpty()) ?: throw UnsafeRange()
+        val size = match.groupValues[2].toLongOrNull() ?: throw UnsafeRange()
+        if (size <= 0 || match.groupValues[1].toLongOrNull() != size - 1) throw UnsafeRange()
+        val meta = metadata(response, size, true)
+        val version = Representation(meta.url, meta.etag ?: throw UnsafeRange(), size)
+        val body = rangeBody(response, version, 0, size)
+        val plan = DownloadSegments.open(temp, version, checksum = meta.checksum)
+        progress(0, size, plan.snapshot())
+        writeRange(job, body, plan, plan.segments.single())
+        return Probe.Full(completedRanges(plan))
+    }
 
     private fun probe(response: Response, saved: PublishedFile?): Probe {
         val range = PROBE_RANGE.matchEntire(response.header("Content-Range").orEmpty()) ?: throw UnsafeRange()
@@ -139,7 +155,7 @@ internal class RangeTransfer(
     private suspend fun downloadRanges(probe: Probe.Version): RemoteFile {
         val version = probe.value
         val plan = withContext(Dispatchers.IO) {
-            DownloadSegments.open(temp, version, tree.config.segmentSizeBytes).also { it.remember(probe.checksum) }
+            DownloadSegments.open(temp, version, tree.config.segmentSizeBytes, probe.checksum)
         }
         progress(plan.downloaded, version.size, plan.snapshot())
         coroutineScope {
@@ -154,6 +170,11 @@ internal class RangeTransfer(
                 }
             }
         }
+        return completedRanges(plan)
+    }
+
+    private fun completedRanges(plan: DownloadSegments): RemoteFile {
+        val version = plan.version
         if (plan.downloaded != version.size || temp.inputStream().use { it.channel.size() } != version.size) {
             throw IOException("已下载区间与临时文件长度不一致")
         }
@@ -174,41 +195,39 @@ internal class RangeTransfer(
                 200, 400, 412, 416, 501 -> throw UnsafeRange()
                 else -> throw IOException("HTTP ${response.code()}")
             }
-            val body = response.body() ?: throw UnsafeRange()
-            val expected = "bytes $offset-$end/${version.size}"
-            if (response.request().url().toString() != version.url || response.header("ETag") != version.etag ||
-                !expected.equals(response.header("Content-Range"), ignoreCase = true) || !identity(response) ||
-                (body.contentLength() >= 0 && body.contentLength() != segment.endExclusive - offset)) throw UnsafeRange()
-
+            val body = rangeBody(response, version, offset, segment.endExclusive)
             plan.remember(FileChecksum.from(response, wholeBody = offset == 0L && segment.endExclusive == version.size))
-            RandomAccessFile(temp, "rw").use { file ->
-                file.seek(offset)
-                val input = body.byteStream()
-                val buffer = ByteArray(tree.rateLimiter?.bufferSize ?: DEFAULT_BUFFER_SIZE)
-                var position = offset
-                var committed = offset
-                var lastSync = System.nanoTime()
-                while (position < segment.endExclusive) {
-                    job.ensureActive()
-                    val remaining = minOf(buffer.size.toLong(), segment.endExclusive - position).toInt()
-                    val count = input.read(buffer, 0, remaining)
-                    if (count < 0) throw EOFException("分块响应提前结束")
-                    tree.rateLimiter?.acquire(count)
-                    file.write(buffer, 0, count)
-                    position += count
-                    val now = System.nanoTime()
-                    if (position < segment.endExclusive &&
-                        (position - committed >= CHECKPOINT_BYTES || now - lastSync >= CHECKPOINT_NANOS)) {
-                        file.fd.sync()
-                        plan.commit(segment, position, progress)
-                        committed = position
-                        lastSync = now
-                    }
-                }
-                if (input.read() != -1) throw UnsafeRange()
+            writeRange(job, body, plan, segment)
+        }
+    }
+
+    private fun rangeBody(response: Response, version: Representation, start: Long, endExclusive: Long): ResponseBody {
+        val body = response.body() ?: throw UnsafeRange()
+        val expected = "bytes $start-${endExclusive - 1}/${version.size}"
+        if (response.request().url().toString() != version.url || response.header("ETag") != version.etag ||
+            !expected.equals(response.header("Content-Range"), ignoreCase = true) || !identity(response) ||
+            (body.contentLength() >= 0 && body.contentLength() != endExclusive - start)) throw UnsafeRange()
+        return body
+    }
+
+    private suspend fun writeRange(job: Job, body: ResponseBody, plan: DownloadSegments, segment: DownloadSegment) {
+        val input = body.byteStream()
+        val buffer = ByteArray(tree.rateLimiter?.bufferSize ?: DEFAULT_BUFFER_SIZE)
+        var position = segment.nextOffset
+        RandomAccessFile(temp, "rw").use { file ->
+            file.seek(position)
+            while (position < segment.endExclusive) {
                 job.ensureActive()
-                file.fd.sync()
-                plan.commit(segment, position, progress)
+                val count = input.read(buffer, 0, minOf(buffer.size.toLong(), segment.endExclusive - position).toInt())
+                if (count < 0) throw EOFException("分块响应提前结束")
+                tree.rateLimiter?.acquire(count)
+                file.write(buffer, 0, count)
+                position += count
+                if (position == segment.endExclusive) {
+                    if (input.read() != -1) throw UnsafeRange()
+                    job.ensureActive()
+                }
+                plan.checkpointWritten(segment, position, file.fd, progress)
             }
         }
     }
@@ -275,8 +294,7 @@ internal class RangeTransfer(
     companion object {
         private const val PROGRESS_BYTES = 256 * 1024
         private const val PROGRESS_NANOS = 100_000_000L
-        private const val CHECKPOINT_BYTES = 1024 * 1024
-        private const val CHECKPOINT_NANOS = 500_000_000L
+        private val WHOLE_RANGE = Regex("""bytes 0-(\d+)/(\d+)""", RegexOption.IGNORE_CASE)
         private val PROBE_RANGE = Regex("""bytes 0-0/(\d+)""", RegexOption.IGNORE_CASE)
         private val STRONG_ETAG = Regex(""""[!#-~\u0080-\u00ff]*"""")
     }

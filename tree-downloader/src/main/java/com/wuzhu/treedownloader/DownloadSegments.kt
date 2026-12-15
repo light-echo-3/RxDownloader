@@ -3,12 +3,15 @@ package com.wuzhu.treedownloader
 import java.io.DataInputStream
 import java.io.EOFException
 import java.io.File
+import java.io.FileDescriptor
 import java.io.IOException
 import java.io.RandomAccessFile
 import java.io.UTFDataFormatException
 import java.util.Collections
 
-internal data class DownloadSegment(val start: Long, val endExclusive: Long, var nextOffset: Long)
+internal class DownloadSegment(val start: Long, val endExclusive: Long, var nextOffset: Long) {
+    var writtenOffset = nextOffset
+}
 
 internal data class Representation(val url: String, val etag: String, val size: Long)
 
@@ -20,13 +23,17 @@ internal class DownloadSegments private constructor(
 ) {
     var checksum: FileChecksum? = null
         private set
+    private var checkpointFailure: IOException? = null
 
     @Synchronized
     fun remember(value: FileChecksum?) {
+        checkpointFailure?.let { throw it }
         val merged = FileChecksum.merge(checksum, value)
         if (merged == checksum) return
-        checksum = merged
-        save()
+        persist {
+            save(newChecksum = merged)
+            checksum = merged
+        }
     }
 
     val downloaded: Long get() = segments.sumOf { it.nextOffset - it.start }
@@ -35,21 +42,49 @@ internal class DownloadSegments private constructor(
         SegmentSnapshot(it.start, it.endExclusive, it.nextOffset)
     }))
 
-    /** Each writer syncs its own descriptor before entering this serialized checkpoint update. */
+    // Android fsync flushes the file. All writers use unbuffered writes to the same temp file;
+    // this monitor captures only offsets registered after their write returned.
+    private var pendingBytes = 0L
+    private var lastSync = System.nanoTime()
+
     @Synchronized
-    fun commit(segment: DownloadSegment, offset: Long, progress: (Long, Long, SegmentProgress) -> Unit) {
-        val previous = segment.nextOffset
-        segment.nextOffset = offset
-        try {
-            save()
-        } catch (e: IOException) {
-            segment.nextOffset = previous
-            throw e
+    fun checkpointWritten(
+        segment: DownloadSegment, offset: Long, fd: FileDescriptor,
+        progress: (Long, Long, SegmentProgress) -> Unit,
+    ) {
+        checkpointFailure?.let { throw it }
+        pendingBytes += offset - segment.writtenOffset
+        segment.writtenOffset = offset
+        if (offset != segment.endExclusive && pendingBytes < 1024 * 1024 &&
+            System.nanoTime() - lastSync < 500_000_000L) return
+        flush(fd, progress)
+    }
+
+    @Synchronized
+    fun flush(fd: FileDescriptor, progress: (Long, Long, SegmentProgress) -> Unit) {
+        checkpointFailure?.let { throw it }
+        if (pendingBytes == 0L) return
+        persist {
+            fd.sync()
+            save(includeWrites = true)
         }
+        segments.forEach { it.nextOffset = it.writtenOffset }
+        pendingBytes = 0
+        lastSync = System.nanoTime()
         progress(downloaded, version.size, snapshot())
     }
 
-    private fun save() {
+    private inline fun persist(write: () -> Unit) {
+        try {
+            write()
+        } catch (error: IOException) {
+            // A sibling may already be waiting on this monitor when cancellation starts.
+            checkpointFailure = error
+            throw error
+        }
+    }
+
+    private fun save(includeWrites: Boolean = false, newChecksum: FileChecksum? = checksum) {
         writeRecord(checkpoint) { out ->
             out.writeInt(MAGIC)
             out.writeUTF(version.url)
@@ -59,9 +94,9 @@ internal class DownloadSegments private constructor(
             for (segment in segments) {
                 out.writeLong(segment.start)
                 out.writeLong(segment.endExclusive)
-                out.writeLong(segment.nextOffset)
+                out.writeLong(if (includeWrites) segment.writtenOffset else segment.nextOffset)
             }
-            out.writeChecksum(checksum)
+            out.writeChecksum(newChecksum)
         }
     }
 
@@ -77,7 +112,10 @@ internal class DownloadSegments private constructor(
             if (file.exists() && !file.delete()) throw IOException("无法移除旧区间断点")
         }
 
-        fun open(temp: File, version: Representation, segmentSizeBytes: Long = DownloadConfig().segmentSizeBytes): DownloadSegments {
+        fun open(
+            temp: File, version: Representation,
+            segmentSizeBytes: Long = DownloadConfig().segmentSizeBytes, checksum: FileChecksum? = null,
+        ): DownloadSegments {
             val file = checkpoint(temp)
             val saved = file.openIfPresent()?.use { stream ->
                 // File.length() also returns zero on a stat error. Confirm an ambiguous zero
@@ -96,7 +134,7 @@ internal class DownloadSegments private constructor(
                     null
                 }
             }
-            if (saved != null) return saved
+            if (saved != null) return saved.also { it.remember(checksum) }
             discard(temp)
             RandomAccessFile(temp, "rw").use {
                 it.setLength(0)
@@ -108,7 +146,10 @@ internal class DownloadSegments private constructor(
                 val length = version.size / count + if (index < version.size % count) 1 else 0
                 DownloadSegment(start, start + length, start).also { start = it.endExclusive }
             }
-            return DownloadSegments(file, version, segments).also { it.save() }
+            return DownloadSegments(file, version, segments).also {
+                it.checksum = checksum
+                it.save()
+            }
         }
 
         private fun read(input: DataInputStream, file: File, length: Long, version: Representation): DownloadSegments? {

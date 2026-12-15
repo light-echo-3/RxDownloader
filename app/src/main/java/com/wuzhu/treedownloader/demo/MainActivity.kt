@@ -42,11 +42,10 @@ class MainActivity : AppCompatActivity() {
                 synchronized(root) {
                     if (root.children.isEmpty()) {
                         root.client = OssNetwork.client
-                        addFiles(root, manifest, folder)
+                        val networkFiles = addFiles(root, manifest, folder)
                         if (intent.getBooleanExtra("ossWarmup", true)) {
-                            // No expected MD5 is supplied, so even existing files need an OSS version probe.
                             val url = OssNetwork.base.newBuilder().addPathSegment("gameList.json").build()
-                            root.warmUp(url.toString(), manifest.length(),
+                            root.warmUp(url.toString(), networkFiles,
                                 limit = intent.getIntExtra("ossWarmupCount", Int.MAX_VALUE))
                         }
                     }
@@ -94,10 +93,12 @@ class MainActivity : AppCompatActivity() {
         outState.putStringArrayList("expandedNodes", ArrayList(expandedNodes))
     }
 
-    private fun addFiles(root: DownloadGroup, entries: JSONArray, destination: File) {
+    private fun addFiles(root: DownloadGroup, entries: JSONArray, destination: File): Int {
+        var networkFiles = 0
         val groups = mutableMapOf("" to root)
         for (index in 0 until entries.length()) {
-            val relative = entries.getJSONObject(index).getString("path")
+            val entry = entries.getJSONObject(index)
+            val relative = entry.getString("path")
             val parts = relative.split('/')
             require(parts.none { it.isEmpty() || it == "." || it == ".." || '\\' in it })
             var group = root
@@ -107,8 +108,12 @@ class MainActivity : AppCompatActivity() {
                 group = groups.getOrPut(prefix) { group.addGroup(directory) }
             }
             val url = OssNetwork.base.newBuilder().apply { parts.forEach { addPathSegment(it) } }.build()
-            group.addTask(url.toString(), File(destination, relative).path)
+            val file = File(destination, relative)
+            val md5 = entry.optString("md5").takeIf { it.isNotBlank() }
+            if (md5 == null || !file.isFile || file.length() != entry.getLong("size")) networkFiles++
+            group.addTask(url.toString(), file.path, md5)
         }
+        return networkFiles
     }
 
     private fun formatBytes(bytes: Long): String = Formatter.formatShortFileSize(this, bytes)

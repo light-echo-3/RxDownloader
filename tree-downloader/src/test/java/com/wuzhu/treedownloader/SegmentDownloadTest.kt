@@ -73,7 +73,7 @@ class SegmentDownloadTest {
                 files.temp.parentFile!!.mkdirs()
                 val plan = DownloadSegments.open(files.temp, Representation(url, tag, 9))
                 files.temp.writeText("123")
-                plan.commit(plan.segments.single(), 3) { _, _, _ -> }
+                plan.saveTestOffset(files.temp, plan.segments.single(), 3)
                 val checkpoint = DownloadSegments.checkpoint(files.temp)
                 val saved = checkpoint.readBytes()
                 val retry = AtomicBoolean()
@@ -275,7 +275,7 @@ class SegmentDownloadTest {
                     .setHeader("Content-Range", "bytes 0-8/9").setHeader("Content-MD5", if (correct) valid else wrong)
                     .setHeader(OssCrc64.HEADER, "11051210869376104954").setBody("123456789"))
                 val target = File(directory.root, "full-range").apply { writeText("previous") }
-                val task = DownloadTask(server.url("/range").toString(), target.path)
+                val task = DownloadTask(server.url("/range").toString(), target.path, config = config)
                 task.download()
                 if (correct) {
                     assertEquals(NodeState.Completed, task.getState())
@@ -297,7 +297,7 @@ class SegmentDownloadTest {
             val plan = DownloadSegments.open(temp, Representation(url, tag, 9))
             plan.remember(FileChecksum.Md5("JfnnlDI7RTiF9RgfG2JNCw=="))
             temp.writeText("123456789")
-            plan.commit(plan.segments.single(), 9) { _, _, _ -> }
+            plan.saveTestOffset(temp, plan.segments.single(), 9)
             val task = DownloadTask(url, target.path)
             dispatch {
                 MockResponse().setResponseCode(206).setHeader("ETag", tag)
@@ -381,7 +381,7 @@ class SegmentDownloadTest {
         val plan = DownloadSegments.open(temp, Representation(url, tag, 9))
         plan.remember(FileChecksum.Crc64(11051210869376104954uL))
         temp.writeText("123456780")
-        plan.commit(plan.segments.single(), 9) { _, _, _ -> }
+        plan.saveTestOffset(temp, plan.segments.single(), 9)
         server.enqueue(MockResponse().setResponseCode(206).setHeader("ETag", tag)
             .setHeader("Content-Range", "bytes 0-0/9").setBody("1"))
         val task = DownloadTask(url, target.path)

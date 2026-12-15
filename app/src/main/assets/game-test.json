@@ -1,10 +1,12 @@
 [
   {
     "path": "gameList.json",
-    "size": 674
+    "size": 674,
+    "md5": "d0302a2c15ba841db520b1b24016e58d"
   },
   {
     "path": "jh_flower_shop/web-mobile_flower_shop_1.0.0.112_14_20261112_170230.zip",
-    "size": 35418443
+    "size": 35418443,
+    "md5": "c29d4866808a7188288e3319384016eb"
   }
 ]

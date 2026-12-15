@@ -36,10 +36,9 @@ class PublishedFileTest {
         .setBody(payload.substring(start, end + 1))
 
     @Test fun publishedRangesReuseWithCurrentHeadersAndPersistOnlyRepresentationMetadata() = runBlocking {
-        server.enqueue(range(0, 0))
         server.enqueue(range(0, 8))
         assertEquals(NodeState.Completed, download("private-token-one").getState())
-        repeat(2) { server.takeRequest() }
+        assertEquals("bytes=0-", server.takeRequest().getHeader("Range"))
         val record = PublishedFile.read(temp)!!
         assertEquals(server.url("/asset").toString(), record.url)
         assertEquals(tag, record.etag)
@@ -53,13 +52,13 @@ class PublishedFileTest {
         val check = server.takeRequest()
         assertEquals("private-token-two", check.getHeader("Authorization"))
         assertEquals(tag, check.getHeader("If-None-Match"))
-        assertEquals(3, server.requestCount)
+        assertEquals(2, server.requestCount)
 
         server.enqueue(MockResponse().setBody("abcdefghi").setHeader("ETag", "\"two\""))
         assertEquals(NodeState.Completed, download("private-token-three").getState())
         assertEquals("abcdefghi", target.readText())
         assertEquals("\"two\"", PublishedFile.read(temp)!!.etag)
-        assertEquals(4, server.requestCount)
+        assertEquals(3, server.requestCount)
     }
 
     @Test fun sequentialFileReusesByRemoteChecksumOrCallerMd5ButNeverBySizeAlone() = runBlocking {
@@ -105,7 +104,7 @@ class PublishedFileTest {
         val plan = DownloadSegments.open(temp, Representation(server.url("/asset").toString(), tag, 9))
         plan.remember(FileChecksum.Md5(digest.base64()))
         temp.writeText("bad bytes")
-        plan.commit(plan.segments.single(), 9) { _, _, _ -> }
+        plan.saveTestOffset(temp, plan.segments.single(), 9)
         assertNull(PublishedFile.read(temp))
         server.enqueue(range(0, 0))
         assertTrue(download().getState() is NodeState.Failed)
@@ -130,7 +129,6 @@ class PublishedFileTest {
 
     @Test fun renameFailureKeepsVerifiedRangesForRetryAndNeverWritesCompletionEarly() = runBlocking {
         assertTrue(target.mkdir())
-        server.enqueue(range(0, 0))
         server.enqueue(range(0, 8))
         assertTrue(download().getState() is NodeState.Failed)
         assertNull(PublishedFile.read(temp))
@@ -140,13 +138,12 @@ class PublishedFileTest {
         assertEquals(NodeState.Completed, download().getState())
         assertEquals(payload, target.readText())
         assertEquals(tag, PublishedFile.read(temp)!!.etag)
-        assertEquals(3, server.requestCount)
+        assertEquals(2, server.requestCount)
     }
 
     @Test fun rangedProbeConfirmsCrcButWeakNotModifiedCannotConfirmVersion() = runBlocking {
         val crc = "11051210869376104954"
-        server.enqueue(range(0, 0).setHeader(OssCrc64.HEADER, crc))
-        server.enqueue(range(0, 8))
+        server.enqueue(range(0, 8).setHeader(OssCrc64.HEADER, crc))
         download()
         assertEquals(FileChecksum.Crc64(crc.toULong()), PublishedFile.read(temp)!!.checksum)
         server.enqueue(range(0, 0).removeHeader("ETag").setHeader(OssCrc64.HEADER, crc))
@@ -155,7 +152,7 @@ class PublishedFileTest {
         server.enqueue(MockResponse().setBody("new bytes"))
         assertEquals(NodeState.Completed, download().getState())
         assertEquals("new bytes", target.readText())
-        assertEquals(5, server.requestCount)
+        assertEquals(4, server.requestCount)
     }
 
     @Test fun truncatedChecksumTrailerNeverBecomesAnUncheckedRecord() = runBlocking {
@@ -164,7 +161,7 @@ class PublishedFileTest {
         val plan = DownloadSegments.open(temp, version)
         plan.remember(FileChecksum.Crc64(11051210869376104954uL))
         temp.writeText("bad bytes")
-        plan.commit(plan.segments.single(), 9) { _, _, _ -> }
+        plan.saveTestOffset(temp, plan.segments.single(), 9)
         RandomAccessFile(DownloadSegments.checkpoint(temp), "rw").use { it.setLength(it.length() - 9) }
         server.enqueue(range(0, 0))
         server.enqueue(range(0, 8))
